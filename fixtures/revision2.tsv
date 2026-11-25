@@ -1,0 +1,4 @@
+# Neither a key re-use nor shared values should cause phantom output
+put	lab	a	@1	alpha moved	color=blue	color=amber	area=west
+delete	lab	c	@1
+put	lab	d	missing	delta	color=red	area=west

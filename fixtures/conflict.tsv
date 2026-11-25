@@ -1,0 +1,2 @@
+put	lab	a	@2	would otherwise succeed	color=yellow
+delete	lab	b	@999

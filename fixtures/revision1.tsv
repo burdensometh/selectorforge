@@ -1,0 +1,5 @@
+# Device tags with two values and a same-named row in another namespace
+put	lab	a	missing	alpha original	color=red	color=amber	area=west
+put	lab	b	missing	beta	color=blue	area=west
+put	lab	c	missing	gamma	color=red	area=east
+put	annex	a	missing	annex original	color=red
