@@ -64,6 +64,32 @@ fn red() -> Query {
     Query::new(KeyWindow::new("lab").unwrap(), parse("(eq color red)").unwrap()).unwrap()
 }
 
+fn query(selector: &str) -> Query {
+    Query::new(KeyWindow::new("lab").unwrap(), parse(selector).unwrap()).unwrap()
+}
+
+fn put(db: &Database, id: &str, check: Check, body: &str, pairs: &[(&str, &str)]) {
+    let row = Row::new(
+        Key::new("lab", id).unwrap(),
+        Fields::from_pairs(pairs.iter().map(|(field, value)| ((*field).to_owned(), (*value).to_owned()))).unwrap(),
+        body,
+    )
+    .unwrap();
+    let mut batch = Batch::default();
+    batch.add(Operation::Put { row, check }).unwrap();
+    db.commit(&batch).unwrap();
+}
+
+fn delete(db: &Database, id: &str, check: Check) {
+    let mut batch = Batch::default();
+    batch.add(Operation::Delete { key: Key::new("lab", id).unwrap(), check }).unwrap();
+    db.commit(&batch).unwrap();
+}
+
+fn ids(page: &selectorforge::select::Page<'_>) -> Vec<String> {
+    page.rows.iter().map(|version| version.row.as_ref().unwrap().key.id().to_owned()).collect()
+}
+
 fn keys(page: &selectorforge::select::Page<'_>) -> Vec<String> {
     page.rows.iter().map(|version| version.row.as_ref().unwrap().key.id().to_owned()).collect()
 }
@@ -208,4 +234,118 @@ fn conditional_process_writers_and_readers_agree_on_commit() {
     let row = Row::new(key, Fields::default(), "plain").unwrap();
     batch.add(Operation::Put { row, check: Check::At(2) }).unwrap();
     assert_eq!(db.commit(&batch).unwrap().sequence, 3);
+}
+
+#[test]
+fn prefix_selector_uses_only_matching_term_ranges_across_segments() {
+    let dir = Arena::new();
+    let db = Database::initialize(&dir.0).unwrap();
+
+    // Sequence 1: row a carries two values sharing the prefix, row b shares
+    // only the field, row c carries another prefixed value.
+    put(&db, "a", Check::Missing, "alpha", &[
+        ("tag", "sensor-1"), ("tag", "sensor-2"), ("color", "red"),
+    ]);
+    put(&db, "b", Check::Missing, "beta", &[("tag", "switch-1"), ("color", "red")]);
+    put(&db, "c", Check::Missing, "gamma", &[("tag", "sensor-3"), ("color", "blue")]);
+    db.maintain(Maintenance::Flush).unwrap();
+    let first = db.snapshot().unwrap().at(3).unwrap();
+
+    let prefix = || query("(prefix tag sensor-)");
+
+    // At the first materialized snapshot, three posting events carry the
+    // prefix and row a still produces one candidate despite two matching values.
+    let page = prefix().page(&first, 50).unwrap();
+    assert_eq!(ids(&page), ["a", "c"]);
+    assert_eq!(page.stats.candidates, 2);
+    assert_eq!(page.stats.matches, 2);
+    assert_eq!(page.stats.physical.events, 3);
+    assert_eq!(page.stats.physical.segment_runs, 1);
+    assert!(!page.stats.scanned);
+
+    // Sequence 4 rewrites c inside the prefix range and sequence 5 adds d.
+    put(&db, "c", Check::At(3), "gamma moved", &[("tag", "sensor-30"), ("color", "red")]);
+    put(&db, "d", Check::Missing, "delta", &[("tag", "sensor-4"), ("color", "blue")]);
+    db.maintain(Maintenance::Flush).unwrap();
+
+    // Later sequences delete d and add an out-of-prefix tag that must never be
+    // examined by the prefix lookup; this run stays in the WAL replay.
+    delete(&db, "d", Check::At(5));
+    put(&db, "e", Check::Missing, "epsilon", &[("tag", "probe-1"), ("color", "red")]);
+    put(&db, "f", Check::Missing, "phi", &[
+        ("name", "传感器A"), ("name", "传感器AB"), ("color", "red"),
+    ]);
+    put(&db, "g", Check::Missing, "gimel", &[("name", "探测器C"), ("color", "blue")]);
+
+    let head = db.snapshot().unwrap();
+    let page = prefix().page(&head, 50).unwrap();
+    assert_eq!(ids(&page), ["a", "c"]);
+    assert_eq!(page.stats.candidates, 3);
+    assert_eq!(page.stats.matches, 2);
+    assert_eq!(page.stats.false_positives, 1);
+    // Segment 1: 3 prefix events, segment 2: 3 (remove + two adds), replay: 1.
+    // switch-1 and probe-1 events are outside the range and never counted.
+    assert_eq!(page.stats.physical.events, 7);
+    assert_eq!(page.stats.physical.runs, 3);
+    assert_eq!(page.stats.physical.segment_runs, 2);
+
+    // The earlier pinned snapshot remains exact after later updates and deletes.
+    let old = prefix().page(&first, 50).unwrap();
+    assert_eq!(ids(&old), ["a", "c"]);
+    assert_eq!(old.stats.matches, 2);
+
+    // Intersection with equality.
+    let both = query("(and (prefix tag sensor-) (eq color red))");
+    assert_eq!(ids(&both.page(&head, 50).unwrap()), ["a", "c"]);
+
+    // Union merges candidate keys, then primary verification decides membership.
+    let either = query("(or (prefix tag sensor-) (eq color red))");
+    let union_page = either.page(&head, 50).unwrap();
+    assert_eq!(ids(&union_page), ["a", "b", "c", "e", "f"]);
+    assert_eq!(union_page.stats.false_positives, 1); // deleted d
+
+    let explanation = either.explain(&head).unwrap();
+    assert_eq!(explanation.len(), 2);
+    let prefix_work = explanation.iter().find(|work| work.prefix).unwrap();
+    assert_eq!(prefix_work.term.field(), "tag");
+    assert_eq!(prefix_work.term.value(), "sensor-");
+    assert_eq!(prefix_work.physical.events, 7);
+    assert!(explanation.iter().filter(|work| !work.prefix).count() == 1);
+
+    // Prefix range never pulls in neighboring terms: an exact lookup of the
+    // out-of-prefix tag examines only its own single term's events.
+    let outside = query("(eq tag probe-1)");
+    assert_eq!(outside.explain(&head).unwrap()[0].physical.events, 1);
+
+    // UTF-8 byte prefix: both Chinese values share the prefix and row f is
+    // returned once; the differently prefixed row g never matches.
+    let chinese = query("(prefix name 传感)");
+    assert_eq!(ids(&chinese.page(&head, 50).unwrap()), ["f"]);
+    assert!(!parse("(prefix name 探测)").unwrap().matches(
+        &head.get(&Key::new("lab", "f").unwrap()).unwrap().row.as_ref().unwrap().fields
+    ));
+
+    // An empty value prefix spans the whole field block: every surviving row
+    // with a tag attribute qualifies, regardless of its value's prefix.
+    let all_tags = query("(prefix tag \"\")");
+    assert_eq!(ids(&all_tags.page(&head, 50).unwrap()), ["a", "b", "c", "e"]);
+    let early_tags = all_tags.page(&first, 50).unwrap();
+    assert_eq!(ids(&early_tags), ["a", "b", "c"]);
+
+    // Key window pagination applies on top of the indexed candidates.
+    let paged = Query::new(
+        KeyWindow::new("lab").unwrap().after("b").unwrap(),
+        parse("(prefix tag sensor-)").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ids(&paged.page(&head, 50).unwrap()), ["c"]);
+
+    // Compaction consolidates the sorted segments without changing any view.
+    db.maintain(Maintenance::Compact).unwrap();
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(ids(&prefix().page(&reopened, 50).unwrap()), ["a", "c"]);
+    let compacted = prefix().page(&reopened, 50).unwrap();
+    assert_eq!(compacted.stats.physical.segment_runs, 1);
+    assert_eq!(ids(&prefix().page(&reopened.at(3).unwrap(), 50).unwrap()), ["a", "c"]);
+    assert_eq!(ids(&chinese.page(&reopened, 50).unwrap()), ["f"]);
 }

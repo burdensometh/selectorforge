@@ -1,4 +1,4 @@
-use super::Expression;
+use super::{Expression, Lookup};
 use crate::posting::{Index, SearchWork, Term};
 use crate::primary::Key;
 use crate::{Result, Sequence};
@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub struct TermWork {
     pub term: Term,
+    pub prefix: bool,
     pub candidates: usize,
     pub physical: SearchWork,
 }
@@ -29,15 +30,21 @@ impl Plan {
         let mut terms = Vec::new();
         let mut known = BTreeMap::new();
         let mut physical = SearchWork::default();
-        for term in expr.terms(namespace)? {
-            let batch = index.candidates(&term, seq);
+        for lookup in expr.lookups(namespace)? {
+            let term = lookup.anchor().clone();
+            let batch = if lookup.is_prefix() {
+                index.prefix_candidates(&term, seq)
+            } else {
+                index.candidates(&term, seq)
+            };
             physical.add(batch.work);
             terms.push(TermWork {
-                term: term.clone(),
+                term,
+                prefix: lookup.is_prefix(),
                 candidates: batch.keys.len(),
                 physical: batch.work,
             });
-            known.insert(term, batch.keys);
+            known.insert(lookup, batch.keys);
         }
         let candidates = combine(namespace, expr, &known)?;
         Ok(Self { terms, physical, candidates })
@@ -58,13 +65,17 @@ impl Plan {
 fn combine(
     namespace: &str,
     expr: &Expression,
-    known: &BTreeMap<Term, BTreeSet<Key>>,
+    known: &BTreeMap<Lookup, BTreeSet<Key>>,
 ) -> Result<Candidates> {
     match expr {
         Expression::All => Ok(Candidates::Universe),
         Expression::Eq { field, value } => {
-            let term = Term::new(namespace, field, value)?;
-            Ok(Candidates::Indexed(known.get(&term).cloned().unwrap_or_default()))
+            let lookup = Lookup::Exact(Term::new(namespace, field, value)?);
+            Ok(Candidates::Indexed(known.get(&lookup).cloned().unwrap_or_default()))
+        }
+        Expression::Prefix { field, value } => {
+            let lookup = Lookup::Prefix(Term::new(namespace, field, value)?);
+            Ok(Candidates::Indexed(known.get(&lookup).cloned().unwrap_or_default()))
         }
         Expression::Or(children) => {
             let mut merged = BTreeSet::new();

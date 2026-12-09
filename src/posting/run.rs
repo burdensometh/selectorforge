@@ -52,6 +52,19 @@ impl Run {
         &self.events[start..end]
     }
 
+    /// Every event whose term belongs to the same namespace and field and whose
+    /// value begins with the anchor value's UTF-8 bytes. The events are sorted
+    /// by term, so the matching terms form one contiguous slice found with two
+    /// binary searches; terms outside the prefix range are never touched.
+    pub(crate) fn events_for_prefix(&self, anchor: &Term) -> &[Event] {
+        let start = self
+            .events
+            .partition_point(|event| term_key(event) < term_key_of(anchor));
+        let end = start
+            + self.events[start..].partition_point(|event| shares_prefix(event, anchor));
+        &self.events[start..end]
+    }
+
     pub(crate) fn candidates(
         &self,
         term: &Term,
@@ -68,6 +81,37 @@ impl Run {
         }
         (matches.len(), additions)
     }
+
+    pub(crate) fn prefix_candidates(
+        &self,
+        prefix: &Term,
+        seq: Sequence,
+        keys: &mut BTreeSet<crate::primary::Key>,
+    ) -> (usize, usize) {
+        let matches = self.events_for_prefix(prefix);
+        let mut additions = 0;
+        for event in matches {
+            if event.seq <= seq && event.action == Action::Add {
+                keys.insert(event.key.clone());
+                additions += 1;
+            }
+        }
+        (matches.len(), additions)
+    }
+}
+
+fn term_key_of(term: &Term) -> (&str, &str, &[u8]) {
+    (term.namespace(), term.field(), term.value().as_bytes())
+}
+
+fn term_key(event: &Event) -> (&str, &str, &[u8]) {
+    term_key_of(&event.term)
+}
+
+fn shares_prefix(event: &Event, anchor: &Term) -> bool {
+    event.term.namespace() == anchor.namespace()
+        && event.term.field() == anchor.field()
+        && event.term.value().as_bytes().starts_with(anchor.value().as_bytes())
 }
 
 pub struct Events<'a> {

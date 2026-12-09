@@ -396,6 +396,7 @@ fn work(work: SearchWork) -> Json {
 fn term_work(planned: &TermWork) -> Json {
     Json::object([
         ("term", term_json(&planned.term)),
+        ("prefix", planned.prefix.into()),
         ("candidates", planned.candidates.into()),
         ("physical", work(planned.physical)),
     ])

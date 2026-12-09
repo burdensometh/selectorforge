@@ -114,6 +114,12 @@ impl<'a> Parser<'a> {
                 self.close()?;
                 Expression::eq(&field, &value)
             }
+            "prefix" => {
+                let field = self.value("expected prefix field")?;
+                let value = self.value("expected prefix value")?;
+                self.close()?;
+                Expression::prefix(&field, &value)
+            }
             "and" | "or" => {
                 let mut children = Vec::new();
                 loop {

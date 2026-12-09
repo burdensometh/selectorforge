@@ -11,14 +11,42 @@ pub const MAX_NODES: usize = 128;
 pub enum Expression {
     All,
     Eq { field: String, value: String },
+    Prefix { field: String, value: String },
     And(Vec<Expression>),
     Or(Vec<Expression>),
+}
+
+/// One indexed lookup a selector needs from the posting index.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Lookup {
+    /// Every posting whose term is exactly the anchor term.
+    Exact(Term),
+    /// Every posting whose term shares the same namespace and field and whose
+    /// value begins with the anchor value's UTF-8 bytes.
+    Prefix(Term),
+}
+
+impl Lookup {
+    pub fn anchor(&self) -> &Term {
+        match self {
+            Self::Exact(term) | Self::Prefix(term) => term,
+        }
+    }
+
+    pub fn is_prefix(&self) -> bool {
+        matches!(self, Self::Prefix(_))
+    }
 }
 
 impl Expression {
     pub fn eq(field: &str, value: &str) -> Result<Self> {
         Term::new("query", field, value)?;
         Ok(Self::Eq { field: field.to_owned(), value: value.to_owned() })
+    }
+
+    pub fn prefix(field: &str, value: &str) -> Result<Self> {
+        Term::new("query", field, value)?;
+        Ok(Self::Prefix { field: field.to_owned(), value: value.to_owned() })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -33,7 +61,9 @@ impl Expression {
         *remaining -= 1;
         match self {
             Self::All => Ok(()),
-            Self::Eq { field, value } => Term::new("query", field, value).map(|_| ()),
+            Self::Eq { field, value } | Self::Prefix { field, value } => {
+                Term::new("query", field, value).map(|_| ())
+            }
             Self::And(children) | Self::Or(children) => {
                 if children.len() < 2 {
                     return Err(Error::Input("boolean operators require at least two operands".into()));
@@ -50,28 +80,36 @@ impl Expression {
         match self {
             Self::All => true,
             Self::Eq { field, value } => fields.matches(field, value),
+            Self::Prefix { field, value } => fields
+                .get(field)
+                .is_some_and(|values| values.iter().any(|candidate| candidate.as_bytes().starts_with(value.as_bytes()))),
             Self::And(children) => children.iter().all(|child| child.matches(fields)),
             Self::Or(children) => children.iter().any(|child| child.matches(fields)),
         }
     }
 
-    pub fn terms(&self, namespace: &str) -> Result<BTreeSet<Term>> {
+    /// The distinct indexed lookups the selector relies on, in term order so
+    /// repeated subexpressions resolve through the same cached candidate set.
+    pub(crate) fn lookups(&self, namespace: &str) -> Result<BTreeSet<Lookup>> {
         validate_name("namespace", namespace, MAX_KEY)?;
         self.validate()?;
-        let mut terms = BTreeSet::new();
-        self.append_terms(namespace, &mut terms)?;
-        Ok(terms)
+        let mut lookups = BTreeSet::new();
+        self.append_lookups(namespace, &mut lookups)?;
+        Ok(lookups)
     }
 
-    fn append_terms(&self, namespace: &str, terms: &mut BTreeSet<Term>) -> Result<()> {
+    fn append_lookups(&self, namespace: &str, lookups: &mut BTreeSet<Lookup>) -> Result<()> {
         match self {
             Self::All => {}
             Self::Eq { field, value } => {
-                terms.insert(Term::new(namespace, field, value)?);
+                lookups.insert(Lookup::Exact(Term::new(namespace, field, value)?));
+            }
+            Self::Prefix { field, value } => {
+                lookups.insert(Lookup::Prefix(Term::new(namespace, field, value)?));
             }
             Self::And(children) | Self::Or(children) => {
                 for child in children {
-                    child.append_terms(namespace, terms)?;
+                    child.append_lookups(namespace, lookups)?;
                 }
             }
         }
@@ -101,6 +139,13 @@ impl fmt::Display for Expression {
             Self::All => output.write_str("all"),
             Self::Eq { field, value } => {
                 output.write_str("(eq ")?;
+                quote(output, field)?;
+                output.write_str(" ")?;
+                quote(output, value)?;
+                output.write_str(")")
+            }
+            Self::Prefix { field, value } => {
+                output.write_str("(prefix ")?;
                 quote(output, field)?;
                 output.write_str(" ")?;
                 quote(output, value)?;

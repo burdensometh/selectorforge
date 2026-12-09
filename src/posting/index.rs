@@ -79,6 +79,24 @@ impl Index {
         candidates
     }
 
+    /// Candidates for every term sharing the anchor's namespace, field, and
+    /// UTF-8 value prefix. Each run narrows to the matching term range with
+    /// binary searches, so terms outside the prefix range never enter the
+    /// candidate flow.
+    pub fn prefix_candidates(&self, prefix: &Term, seq: Sequence) -> CandidateSet {
+        let mut candidates = CandidateSet::default();
+        for run in &self.runs {
+            let (events, additions) = run.prefix_candidates(prefix, seq, &mut candidates.keys);
+            candidates.work.runs += 1;
+            if matches!(run.source(), RunSource::Segment(_)) {
+                candidates.work.segment_runs += 1;
+            }
+            candidates.work.events += events;
+            candidates.work.additions += additions;
+        }
+        candidates
+    }
+
     pub fn membership(&self, term: &Term, seq: Sequence) -> Result<BTreeSet<Key>> {
         let mut by_key = BTreeMap::<Key, (Sequence, Action)>::new();
         for run in &self.runs {

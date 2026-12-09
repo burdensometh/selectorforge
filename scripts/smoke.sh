@@ -30,6 +30,16 @@ assert_contains "$new" '"id":"d"'
 old=$(run find lab '(eq color red)' --at 1)
 assert_contains "$old" '"id":"a"'
 assert_contains "$old" '"id":"c"'
+prefixed=$(run find lab '(prefix color r)')
+assert_contains "$prefixed" '"id":"d"'
+if printf '%s' "$prefixed" | grep -q '"id":"b"'; then
+    printf '%s\n' 'prefix selector returned a value outside the prefix range' >&2; exit 1
+fi
+prefixed_old=$(run find lab '(prefix color r)' --at 1)
+assert_contains "$prefixed_old" '"id":"a"'
+assert_contains "$prefixed_old" '"id":"c"'
+assert_contains "$(run explain lab '(prefix color r)')" '"scan":false'
+assert_contains "$(run explain lab '(prefix color r)')" '"prefix":true'
 assert_contains "$(run reconcile lab color=red color=blue)" '"consistent":true'
 assert_contains "$(run status)" '"posting_watermark":2'
 assert_contains "$(run ledger --limit 1)" '"next_after":1'
