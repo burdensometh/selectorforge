@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
     pub head: Sequence,
+    pub retained: Sequence,
     pub row_watermark: Sequence,
     pub posting_watermark: Sequence,
     pub manifest_generation: u64,
@@ -25,6 +26,7 @@ impl Status {
     fn from_state(state: &Recovered) -> Self {
         Self {
             head: state.archive.commits,
+            retained: state.manifest.retained(),
             row_watermark: state.manifest.through(Side::Rows),
             posting_watermark: state.manifest.through(Side::Postings),
             manifest_generation: state.manifest.generation(),
@@ -57,7 +59,18 @@ impl ReadView {
                 self.state.archive.commits
             )));
         }
+        if seq < self.retained() {
+            return Err(Error::Unavailable(format!(
+                "snapshot {seq} is below retained boundary {}",
+                self.retained()
+            )));
+        }
         Ok(Self { seq, state: Arc::clone(&self.state) })
+    }
+
+    /// Oldest sequence this captured view can still serve exactly.
+    pub fn retained(&self) -> Sequence {
+        self.state.retained()
     }
 
     pub fn sequence(&self) -> Sequence {

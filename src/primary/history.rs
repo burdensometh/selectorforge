@@ -20,6 +20,10 @@ impl Primary {
         self.versions.get(key).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn histories(&self) -> impl Iterator<Item = (&Key, &[Version])> {
+        self.versions.iter().map(|(key, versions)| (key, versions.as_slice()))
+    }
+
     pub fn versions(&self) -> impl Iterator<Item = (&Key, &Version)> {
         self.versions.iter().flat_map(|(key, versions)| {
             versions.iter().map(move |version| (key, version))
@@ -84,5 +88,31 @@ impl Primary {
             by_sequence.entry(version.seq).or_default().push((key, version));
         }
         by_sequence
+    }
+
+    /// Compresses a full history to everything a reader with `boundary` as its
+    /// oldest visible sequence still needs:
+    ///
+    /// - every version newer than `boundary`, and
+    /// - for each key, the single version in effect at `boundary` (the newest
+    ///   version at or below it), including a tombstone.
+    ///
+    /// Effective lookups and future predicates for any sequence at or above
+    /// `boundary` keep their exact previous state, so conditional writes such as
+    /// `@SEQ` still resolve across the retained boundary.
+    pub(crate) fn retain(&self, boundary: Sequence) -> Self {
+        let mut kept = Self::default();
+        for (key, history) in self.histories() {
+            let base = history.partition_point(|version| version.seq <= boundary);
+            if let Some(version) = base.checked_sub(1).map(|index| &history[index]) {
+                kept.insert(key.clone(), version.clone())
+                    .expect("retained baseline has a unique sequence");
+            }
+            for version in &history[base..] {
+                kept.insert(key.clone(), version.clone())
+                    .expect("retained suffix preserves distinct sequences");
+            }
+        }
+        kept
     }
 }

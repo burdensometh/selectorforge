@@ -13,17 +13,28 @@ pub(super) struct Recovered {
     pub(super) archive: Archive,
 }
 
+impl Recovered {
+    /// Oldest sequence this view may still serve. Sequences below this have been
+    /// summarised away by retention and can no longer be reconstructed exactly.
+    pub(super) fn retained(&self) -> Sequence {
+        self.manifest.retained()
+    }
+}
+
 pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
     let mut loaded = layout.load()?;
+    let retained = loaded.manifest.retained();
     let row_coverage = loaded.manifest.through(Side::Rows);
     let index_coverage = loaded.manifest.through(Side::Postings);
-    let mut reconciliation = Reconciliation::new(&loaded.index, row_coverage, index_coverage);
+    let mut reconciliation = Reconciliation::new(&loaded.index, retained, row_coverage, index_coverage);
     let mut redo = Primary::default();
     let archive = journal.replay(|transaction, receipt| {
         let head = receipt.sequence - 1;
         transaction.verify(&redo, head)?;
-        reconciliation.rows(&loaded.primary, &transaction)?;
-        reconciliation.postings(&transaction, receipt)?;
+        if receipt.sequence > retained {
+            reconciliation.rows(&loaded.primary, &transaction)?;
+            reconciliation.postings(&transaction, receipt)?;
+        }
         if receipt.sequence > row_coverage {
             loaded.primary.apply(&transaction.rows)?;
         }
@@ -36,8 +47,15 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
             archive.commits
         )));
     }
+    if retained > archive.commits {
+        return Err(Error::Corrupt(format!(
+            "retention boundary {retained} exceeds confirmed WAL {}",
+            archive.commits
+        )));
+    }
     let replay_postings = reconciliation.finish()?;
-    if loaded.primary != redo {
+    let expected = redo.retain(retained);
+    if loaded.primary != expected {
         return Err(Error::Corrupt("materialized row history differs from sealed WAL".into()));
     }
     loaded.index.add_replay(replay_postings)?;
@@ -58,6 +76,7 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
 }
 
 struct Reconciliation<'a> {
+    retained: Sequence,
     row_coverage: Sequence,
     index_coverage: Sequence,
     physical_postings: BTreeMap<Sequence, Vec<&'a Event>>,
@@ -65,17 +84,22 @@ struct Reconciliation<'a> {
 }
 
 impl<'a> Reconciliation<'a> {
-    fn new(index: &'a Index, row_coverage: Sequence, index_coverage: Sequence) -> Self {
+    fn new(
+        index: &'a Index,
+        retained: Sequence,
+        row_coverage: Sequence,
+        index_coverage: Sequence,
+    ) -> Self {
         let mut physical_postings = BTreeMap::<_, Vec<_>>::new();
-        for event in index.events() {
+        for event in index.events().filter(|event| event.seq > retained) {
             physical_postings.entry(event.seq).or_default().push(event);
         }
-        Self { row_coverage, index_coverage, physical_postings, new_postings: Vec::new() }
+        Self { retained, row_coverage, index_coverage, physical_postings, new_postings: Vec::new() }
     }
 
     fn rows(&self, primary: &Primary, transaction: &Transaction) -> Result<()> {
         let seq = transaction.sequence();
-        if seq <= self.row_coverage {
+        if seq > self.retained && seq <= self.row_coverage {
             for change in &transaction.rows.changes {
                 let current = primary.at(&change.key, seq);
                 if !current.is_some_and(|version: &Version| version.seq == seq && version.row == change.after) {

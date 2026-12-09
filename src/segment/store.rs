@@ -1,7 +1,7 @@
 use super::file::{RunReader, RunWriter};
 use super::{Coverage, Manifest, Pair, RunInfo, Side};
 use crate::journal::{frame, records};
-use crate::posting::{Event, Index};
+use crate::posting::{Event, Index, from_history};
 use crate::primary::{Key, Primary};
 use crate::{Error, Result, Sequence};
 use std::collections::BTreeSet;
@@ -148,6 +148,57 @@ impl Layout {
             manifest.extended(pair)?
         };
         self.store_manifest(&next, &mut phase)?;
+        Ok(next)
+    }
+
+    /// Rewrites both sorted streams so that they hold only the history needed by
+    /// a reader whose oldest visible sequence is `target`. Versions at or below
+    /// `target` collapse to the single version in effect at that point (so
+    /// still-valid pre-boundary attributes and tombstones survive as a baseline),
+    /// while every later version is preserved. The posting stream is regenerated
+    /// from the collapsed rows, so adds, removals, and re-insertions across the
+    /// boundary keep their exact meaning. The boundary is recorded in the
+    /// manifest so later opens and readers honour it.
+    pub(crate) fn retain(
+        &self,
+        manifest: &Manifest,
+        primary: &Primary,
+        head: Sequence,
+        target: Sequence,
+    ) -> Result<Manifest> {
+        if target > head {
+            return Err(Error::Unavailable(format!(
+                "retention boundary {target} is above head {head}"
+            )));
+        }
+        if target < manifest.retained() {
+            return Err(Error::Conflict(format!(
+                "retention boundary {target} is below the existing boundary {}",
+                manifest.retained()
+            )));
+        }
+        if target == manifest.retained() {
+            return Ok(manifest.clone());
+        }
+        if head == 0 {
+            if target != 0 {
+                return Err(Error::Unavailable("cannot retain history above an empty archive".into()));
+            }
+            return Ok(manifest.clone());
+        }
+
+        let retained = primary.retain(target);
+        let events = from_history(&retained, head);
+        let mut index = Index::default();
+        index.add_replay(events)?;
+
+        let generation = manifest.next_generation()?;
+        let coverage = Coverage::checked(0, head)?;
+        let rows = self.write_rows(generation, coverage, &retained)?;
+        let postings = self.write_postings(generation, coverage, &index)?;
+        let pair = Pair { generation, rows, postings };
+        let next = Manifest::retained_pair(pair, target)?;
+        self.store_manifest(&next, &mut |_| Ok(()))?;
         Ok(next)
     }
 

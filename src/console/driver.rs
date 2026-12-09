@@ -50,8 +50,15 @@ pub fn execute(
             let kind = match action {
                 Maintenance::Flush => "flush",
                 Maintenance::Compact => "compact",
+                Maintenance::Retain => {
+                    return Err(Error::Input("retain needs an explicit boundary".into()));
+                }
             };
             Ok(render::manifest(kind, &result))
+        }
+        Command::Retain(boundary) => {
+            let result = database.retain(boundary)?;
+            Ok(render::manifest("retain", &result))
         }
         Command::Trim => {
             let removed = database.trim_tail()?;

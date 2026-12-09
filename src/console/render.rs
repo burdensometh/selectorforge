@@ -42,6 +42,7 @@ pub fn help() -> Json {
         "receipt SEQ",
         "flush",
         "compact",
+        "retain SEQ",
         "files",
         "inventory",
         "collect",
@@ -68,6 +69,7 @@ pub fn status(view: &ReadView) -> Json {
     response("status", [
         ("sequence", view.sequence().into()),
         ("head", state.head.into()),
+        ("retained", state.retained.into()),
         ("row_watermark", state.row_watermark.into()),
         ("posting_watermark", state.posting_watermark.into()),
         ("generation", state.manifest_generation.into()),
@@ -159,6 +161,7 @@ pub fn manifest(kind: &'static str, data: &Manifest) -> Json {
     ]));
     response(kind, [
         ("generation", data.generation().into()),
+        ("retained", data.retained().into()),
         ("row_watermark", data.through(Side::Rows).into()),
         ("posting_watermark", data.through(Side::Postings).into()),
         ("segments", Json::array(pairs)),
@@ -226,6 +229,7 @@ pub fn audit(report: Audit) -> Json {
 pub fn inventory(data: selectorforge::recovery::Inventory) -> Json {
     response("inventory", [
         ("generation", data.generation.into()),
+        ("retained", data.retained.into()),
         ("wal_head", data.archive.commits.into()),
         ("wal_bytes", data.archive.size.into()),
         ("wal_confirmed_bytes", data.archive.valid_bytes.into()),

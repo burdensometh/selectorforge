@@ -28,6 +28,7 @@ pub enum Command {
     Write(Operation),
     Apply(PathBuf),
     Maintain(Maintenance),
+    Retain(Sequence),
     Trim,
     Files,
     Inventory,
@@ -128,6 +129,11 @@ impl Command {
             }
             "flush" => only(args, Self::Maintain(Maintenance::Flush))?,
             "compact" => only(args, Self::Maintain(Maintenance::Compact))?,
+            "retain" => {
+                let (seq, rest) = value(args, "retain sequence")?;
+                let seq = number(seq, "retain sequence")?;
+                only(rest, Self::Retain(seq))?
+            }
             "trim-tail" => only(args, Self::Trim)?,
             "files" => only(args, Self::Files)?,
             "inventory" => only(args, Self::Inventory)?,

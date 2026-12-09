@@ -2,7 +2,8 @@ use crate::journal::binary::{Decoder, Encoder};
 use crate::{Error, Result, Sequence};
 use std::fmt;
 
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
+const LEGACY_FORMAT: u8 = 1;
 pub const MAX_RUNS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -108,12 +109,19 @@ impl Pair {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Manifest {
     generation: u64,
+    retained: Sequence,
     runs: Vec<Pair>,
 }
 
 impl Manifest {
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Oldest sequence that a reopened database still serves. Sequences below
+    /// this boundary have been discarded from the sorted row and posting files.
+    pub fn retained(&self) -> Sequence {
+        self.retained
     }
 
     pub fn runs(&self) -> &[Pair] {
@@ -134,13 +142,20 @@ impl Manifest {
         }
         let mut runs = self.runs.clone();
         runs.push(pair);
-        let manifest = Self { generation: pair.generation, runs };
+        let manifest = Self { generation: pair.generation, retained: self.retained, runs };
         manifest.validate()?;
         Ok(manifest)
     }
 
     pub(crate) fn replaced(&self, pair: Pair) -> Result<Self> {
-        let manifest = Self { generation: pair.generation, runs: vec![pair] };
+        let manifest = Self { generation: pair.generation, retained: self.retained, runs: vec![pair] };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Builds a manifest whose single pair holds only the retained history.
+    pub(crate) fn retained_pair(pair: Pair, retained: Sequence) -> Result<Self> {
+        let manifest = Self { generation: pair.generation, retained, runs: vec![pair] };
         manifest.validate()?;
         Ok(manifest)
     }
@@ -150,6 +165,7 @@ impl Manifest {
         let mut encoder = Encoder::default();
         encoder.u8(FORMAT);
         encoder.u64(self.generation);
+        encoder.u64(self.retained);
         encoder.sized(self.runs.len())?;
         for run in &self.runs {
             encoder.u64(run.generation);
@@ -161,10 +177,12 @@ impl Manifest {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut decoder = Decoder::new(bytes);
-        if decoder.u8()? != FORMAT {
+        let format = decoder.u8()?;
+        if format != FORMAT && format != LEGACY_FORMAT {
             return Err(Error::Corrupt("unsupported manifest version".into()));
         }
         let generation = decoder.u64()?;
+        let retained = if format >= 2 { decoder.u64()? } else { 0 };
         let count = decoder.sized(MAX_RUNS)?;
         let mut runs = Vec::with_capacity(count);
         for _ in 0..count {
@@ -175,7 +193,7 @@ impl Manifest {
             });
         }
         decoder.finish()?;
-        let manifest = Self { generation, runs };
+        let manifest = Self { generation, retained, runs };
         manifest.validate()?;
         Ok(manifest)
     }
@@ -205,6 +223,16 @@ impl Manifest {
         }
         if last != self.generation {
             return Err(Error::Corrupt("manifest generation differs from its last pair".into()));
+        }
+        if self.runs.is_empty() {
+            if self.retained != 0 {
+                return Err(Error::Corrupt("retention boundary without any segment runs".into()));
+            }
+        } else if self.retained > rows_through || self.retained > postings_through {
+            return Err(Error::Corrupt(format!(
+                "retention boundary {} is above segment coverage {rows_through}/{postings_through}",
+                self.retained
+            )));
         }
         Ok(())
     }

@@ -62,6 +62,8 @@ impl FromStr for StopPoint {
 pub enum Maintenance {
     Flush,
     Compact,
+    /// Shrink reopenable history to the retained boundary given at the call site.
+    Retain,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +147,9 @@ impl Database {
         action: Maintenance,
         mut observer: impl FnMut(StopPoint) -> Result<()>,
     ) -> Result<Manifest> {
+        if action == Maintenance::Retain {
+            return Err(Error::Input("retain needs an explicit boundary via Database::retain".into()));
+        }
         let _guard = self.lock().exclusive()?;
         let state = replay::load(&self.layout, &self.journal)?;
         self.layout.publish(
@@ -155,6 +160,16 @@ impl Database {
             action == Maintenance::Compact,
             |boundary| observer(StopPoint::Segment(boundary)),
         )
+    }
+
+    /// Discard reopenable history below `boundary` and physically shrink both
+    /// sorted streams. The retained baseline for each key survives, so reads at
+    /// or above `boundary` stay exact even for attributes that predate it, and a
+    /// later reopen enforces the same boundary.
+    pub fn retain(&self, boundary: crate::Sequence) -> Result<Manifest> {
+        let _guard = self.lock().exclusive()?;
+        let state = replay::load(&self.layout, &self.journal)?;
+        self.layout.retain(&state.manifest, &state.primary, state.archive.commits, boundary)
     }
 
     pub fn trim_tail(&self) -> Result<u64> {

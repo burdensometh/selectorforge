@@ -65,6 +65,7 @@ impl StreamInventory {
 #[derive(Clone, Debug)]
 pub struct Inventory {
     pub generation: u64,
+    pub retained: Sequence,
     pub archive: Archive,
     pub rows: StreamInventory,
     pub index: StreamInventory,
@@ -86,6 +87,7 @@ impl Database {
         }
         Ok(Inventory {
             generation: view.manifest().generation(),
+            retained: view.manifest().retained(),
             archive: view.archive(),
             rows,
             index,

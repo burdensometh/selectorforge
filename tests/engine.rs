@@ -183,8 +183,7 @@ fn physical_pair_publication_uses_one_manifest() {
 }
 
 #[test]
-fn conditional_process_writers_and_readers_agree_on_commit() {
-    let dir = Arena::new();
+fn conditional_process_writers_and_readers_agree_on_commit() {    let dir = Arena::new();
     dir.ok(&["init"]);
     dir.ok(&["put", "lab", "a", "missing", "baseline", "color=red"]);
     let db = Database::open(&dir.0);
@@ -208,4 +207,100 @@ fn conditional_process_writers_and_readers_agree_on_commit() {
     let row = Row::new(key, Fields::default(), "plain").unwrap();
     batch.add(Operation::Put { row, check: Check::At(2) }).unwrap();
     assert_eq!(db.commit(&batch).unwrap().sequence, 3);
+}
+
+#[test]
+fn retention_keeps_baseline_and_shrinks_both_streams() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+    let db = Database::open(&dir.0);
+    let full = db.snapshot().unwrap();
+    assert_eq!(full.retained(), 0);
+    assert_eq!(full.status().row_events, 7);
+    let before_pressure = db.inventory().unwrap();
+    assert_eq!(before_pressure.rows.stored_records, 7);
+
+    // Boundary 2: `a` was red at 1 and is blue at 2, `c` was deleted at 2, `b` was
+    // already blue before the boundary, and `d`/annex-a are only introduced after it.
+    let old = db.snapshot().unwrap();
+    let manifest = db.retain(2).unwrap();
+    assert_eq!(manifest.retained(), 2);
+    assert_eq!(manifest.runs().len(), 1);
+    assert_eq!(manifest.through(Side::Rows), 2);
+    assert_eq!(manifest.through(Side::Postings), 2);
+
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(reopened.retained(), 2);
+    assert!(reopened.audit(4).consistent());
+
+    // Results at or after the boundary stay exact, including an pre-boundary
+    // attribute that is still effective and a deletion that stays deleted.
+    assert_eq!(keys(&red().page(&reopened.at(2).unwrap(), 20).unwrap()), ["d"]);
+    assert_eq!(keys(&red().page(&reopened, 20).unwrap()), ["d"]);
+    assert!(reopened.get(&Key::new("lab", "c").unwrap()).is_some_and(|version| !version.present()));
+    assert_eq!(reopened.index().membership(&term("lab", "amber"), 2).unwrap().len(), 1);
+    assert_eq!(reopened.index().membership(&term("lab", "blue"), 2).unwrap().len(), 2);
+
+    // Re-insertion after the boundary is exact too (c was deleted at 2 then
+    // restored at 3).
+    dir.ok(&["put", "lab", "c", "missing", "gamma restored", "color=red"]);
+    let latest = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(keys(&red().page(&latest, 20).unwrap()), ["c", "d"]);
+
+    // Below the boundary is explicitly rejected rather than silently wrong.
+    let stale = dir.run(&["find", "lab", "(eq color red)", "--at", "1"]);
+    assert_eq!(stale.status.code(), Some(4), "{}", String::from_utf8_lossy(&stale.stderr));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("retained boundary 2"));
+    assert_eq!(reopened.at(1).unwrap_err().code(), "unavailable");
+    assert_eq!(reopened.at(0).unwrap_err().code(), "unavailable");
+
+    // Physical shrink is real: both sorted files drop records they no longer need.
+    let after = db.inventory().unwrap();
+    assert!(after.rows.stored_records < before_pressure.rows.stored_records);
+    assert!(after.index.stored_records < before_pressure.index.stored_records);
+    assert_eq!(after.rows.replayed_records, after.archive.row_events - after.rows.stored_records);
+    assert_eq!(after.index.replayed_records, after.archive.posting_events - after.index.stored_records);
+
+    // An already-open older view keeps reading to completion from the snapshot it
+    // captured before retention ran.
+    let mut walk = Walk::new(old.at(1).unwrap(), red(), 1).unwrap();
+    assert_eq!(walk.step().unwrap().keys[0].id(), "a");
+    let rest = walk.step().unwrap();
+    assert!(rest.state.complete);
+    assert_eq!(rest.keys[0].id(), "c");
+    assert_eq!(keys(&red().page(&old, 20).unwrap()), ["d"]);
+    assert_eq!(keys(&red().page(&old.at(1).unwrap(), 20).unwrap()), ["a", "c"]);
+
+    // Conditional writes that span the boundary still resolve from the baseline.
+    dir.ok(&["put", "lab", "b", "@1", "beta revised", "color=green"]);
+    let head = db.snapshot().unwrap();
+    assert_eq!(head.sequence(), 4);
+    assert_eq!(keys(&red().page(&head, 20).unwrap()), ["c", "d"]);
+
+    // `collect` reclaims every superseded generation file.
+    let removed = db.collect().unwrap();
+    assert!(removed.iter().any(|file| file.generation < after.generation));
+}
+
+#[test]
+fn retention_refuses_boundaries_it_cannot_serve() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    let db = Database::open(&dir.0);
+
+    let above = dir.run(&["retain", "2"]);
+    assert_eq!(above.status.code(), Some(4), "{}", String::from_utf8_lossy(&above.stderr));
+    assert!(db.retain(1).is_ok());
+    let below = dir.run(&["retain", "0"]);
+    assert_eq!(below.status.code(), Some(3), "{}", String::from_utf8_lossy(&below.stderr));
+    assert!(db.retain(1).is_ok());
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(reopened.retained(), 1);
+    assert_eq!(keys(&red().page(&reopened, 20).unwrap()), ["a", "c"]);
+    assert!(reopened.at(0).unwrap_err().code() == "unavailable");
 }
