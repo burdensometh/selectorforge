@@ -19,6 +19,7 @@ pub struct Status {
     pub wal_bytes: u64,
     pub wal_confirmed_bytes: u64,
     pub tail: Tail,
+    pub index_available: bool,
 }
 
 impl Status {
@@ -26,7 +27,13 @@ impl Status {
         Self {
             head: state.archive.commits,
             row_watermark: state.manifest.through(Side::Rows),
-            posting_watermark: state.manifest.through(Side::Postings),
+            // While the derived index is unavailable it can answer nothing, so
+            // it must not advertise a watermark that implies queryable postings.
+            posting_watermark: if state.index.is_available() {
+                state.manifest.through(Side::Postings)
+            } else {
+                0
+            },
             manifest_generation: state.manifest.generation(),
             segment_pairs: state.manifest.runs().len(),
             row_events: state.primary.event_count(),
@@ -35,6 +42,7 @@ impl Status {
             wal_bytes: state.archive.size,
             wal_confirmed_bytes: state.archive.valid_bytes,
             tail: state.archive.tail,
+            index_available: state.index.is_available(),
         }
     }
 }
@@ -84,6 +92,14 @@ impl ReadView {
         &self.state.index
     }
 
+    pub fn index_available(&self) -> bool {
+        self.state.index.is_available()
+    }
+
+    pub fn index_fault(&self) -> Option<&str> {
+        self.state.index.fault()
+    }
+
     pub fn get(&self, key: &Key) -> Option<&Version> {
         self.state.primary.at(key, self.seq)
     }
@@ -106,5 +122,14 @@ impl ReadView {
 
     pub fn audit(&self, max_examples: usize) -> Audit {
         posting::audit(&self.state.primary, &self.state.index, self.seq, max_examples)
+    }
+
+    pub fn audit_checked(&self, max_examples: usize) -> Result<Audit> {
+        if let Some(reason) = self.state.index.fault() {
+            return Err(Error::Unavailable(format!(
+                "cannot verify attribute index: {reason}; rebuild the index"
+            )));
+        }
+        Ok(self.audit(max_examples))
     }
 }

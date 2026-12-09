@@ -1,6 +1,7 @@
 use super::locks::DirectoryLock;
 use super::{ReadView, replay};
 use crate::journal::{Archive, Boundary, CommitReceipt, Journal, Transaction};
+use crate::posting::Index;
 use crate::primary::Batch;
 use crate::segment::{Layout, Manifest, PhysicalFile, PublishBoundary};
 use crate::{Error, Result};
@@ -147,12 +148,54 @@ impl Database {
     ) -> Result<Manifest> {
         let _guard = self.lock().exclusive()?;
         let state = replay::load(&self.layout, &self.journal)?;
+        // Publishing rows/postings while the derived index is unavailable would
+        // write posting segments that claim coverage they do not hold, pushing
+        // the posting watermark past queryable data. Require a rebuild first.
+        if !state.index.is_available() {
+            return Err(Error::Unavailable(
+                "attribute index is unavailable; run rebuild before flush or compact".into(),
+            ));
+        }
         self.layout.publish(
             &state.manifest,
             &state.primary,
             &state.index,
             state.archive.commits,
             action == Maintenance::Compact,
+            |boundary| observer(StopPoint::Segment(boundary)),
+        )
+    }
+
+    /// Rebuild the derived posting index in place from the primary row
+    /// history, materializing the whole row history and a freshly derived
+    /// posting history as one new generation. The publication is atomic: if
+    /// the process exits before the manifest is published, reopening keeps the
+    /// previous (possibly unavailable) index and the rebuild can be retried;
+    /// if it exits after, the new complete index is used. Because the manifest
+    /// names the new pair only when both files are installed and synced, the
+    /// posting watermark never advances past what can actually be queried.
+    pub fn rebuild_index(&self) -> Result<Manifest> {
+        self.rebuild_observed(|_| Ok(()))
+    }
+
+    pub fn rebuild_observed(
+        &self,
+        mut observer: impl FnMut(StopPoint) -> Result<()>,
+    ) -> Result<Manifest> {
+        let _guard = self.lock().exclusive()?;
+        let state = replay::load(&self.layout, &self.journal)?;
+        let target = state.archive.commits;
+        // Derive postings for the entire retained history directly from the
+        // primary row versions, which are authoritative and independently
+        // checksummed. This does not consult the damaged posting files at all.
+        let events = crate::posting::from_history(&state.primary, target);
+        let index = Index::from_events(events)?;
+        self.layout.publish(
+            &state.manifest,
+            &state.primary,
+            &index,
+            target,
+            true,
             |boundary| observer(StopPoint::Segment(boundary)),
         )
     }

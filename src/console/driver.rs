@@ -53,6 +53,10 @@ pub fn execute(
             };
             Ok(render::manifest(kind, &result))
         }
+        Command::Rebuild => {
+            let result = database.rebuild_observed(observer)?;
+            Ok(render::manifest("rebuild", &result))
+        }
         Command::Trim => {
             let removed = database.trim_tail()?;
             Ok(render::response("trim-tail", [("removed_bytes", removed.into())]))
@@ -103,7 +107,7 @@ fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
         ReadCommand::Find { query, limit } => Ok(render::page(query.page(view, limit)?)),
         ReadCommand::Count(query) => Ok(render::count(query.count(view)?)),
         ReadCommand::Explain(query) => Ok(render::explain(seq, query.plan(view)?)),
-        ReadCommand::Verify => Ok(render::audit(view.audit(16))),
+        ReadCommand::Verify => Ok(render::audit(view.audit_checked(16)?)),
         ReadCommand::Reconcile { namespace, terms } => {
             Ok(render::reconcile(view.reconcile_membership(&namespace, terms, 12)?))
         }

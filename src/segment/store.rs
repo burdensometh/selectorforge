@@ -37,6 +37,10 @@ pub struct Loaded {
     pub manifest: Manifest,
     pub primary: Primary,
     pub index: Index,
+    /// Set when the posting stream cannot be read in full. The row history is
+    /// still loaded; the index is empty and must be rebuilt before attribute
+    /// queries can answer.
+    pub postings_fault: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,13 +79,27 @@ impl Layout {
     pub fn load(&self) -> Result<Loaded> {
         let manifest = self.read_manifest()?;
         let mut primary = Primary::default();
-        let mut index = Index::default();
         for pair in manifest.runs() {
             self.read_rows(*pair, &mut primary)?;
-            let events = self.read_postings(*pair)?;
-            index.add_segment(pair.generation, events)?;
         }
-        Ok(Loaded { manifest, primary, index })
+        // The row stream is authoritative and must load cleanly. The posting
+        // stream is derived data: if any posting run is unreadable we keep the
+        // rows and report the fault rather than failing the whole open.
+        let mut index = Index::default();
+        let mut fault = None;
+        for pair in manifest.runs() {
+            match self.read_postings(*pair) {
+                Ok(events) => {
+                    index.add_segment(pair.generation, events)?;
+                }
+                Err(error) => {
+                    fault = Some(error.to_string());
+                    index = Index::default();
+                    break;
+                }
+            }
+        }
+        Ok(Loaded { manifest, primary, index, postings_fault: fault })
     }
 
     fn read_rows(&self, pair: Pair, primary: &mut Primary) -> Result<()> {

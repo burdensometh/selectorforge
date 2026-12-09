@@ -17,13 +17,22 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
     let mut loaded = layout.load()?;
     let row_coverage = loaded.manifest.through(Side::Rows);
     let index_coverage = loaded.manifest.through(Side::Postings);
-    let mut reconciliation = Reconciliation::new(&loaded.index, row_coverage, index_coverage);
+    let index_healthy = loaded.postings_fault.is_none();
+
+    // With a healthy posting stream every sealed transaction is cross-checked
+    // against the materialized postings. When the posting stream is damaged we
+    // still recover every row from the primary history and sealed WAL; the
+    // index is then marked unavailable until it is rebuilt from those rows.
+    let mut reconciliation = index_healthy
+        .then(|| Reconciliation::new(&loaded.index, row_coverage, index_coverage));
     let mut redo = Primary::default();
     let archive = journal.replay(|transaction, receipt| {
         let head = receipt.sequence - 1;
         transaction.verify(&redo, head)?;
-        reconciliation.rows(&loaded.primary, &transaction)?;
-        reconciliation.postings(&transaction, receipt)?;
+        if let Some(reconciliation) = reconciliation.as_mut() {
+            reconciliation.rows(&loaded.primary, &transaction)?;
+            reconciliation.postings(&transaction, receipt)?;
+        }
         if receipt.sequence > row_coverage {
             loaded.primary.apply(&transaction.rows)?;
         }
@@ -36,22 +45,33 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
             archive.commits
         )));
     }
-    let replay_postings = reconciliation.finish()?;
     if loaded.primary != redo {
         return Err(Error::Corrupt("materialized row history differs from sealed WAL".into()));
     }
-    loaded.index.add_replay(replay_postings)?;
-    let audit = posting::audit(&loaded.primary, &loaded.index, archive.commits, 1);
-    if !audit.consistent() {
-        return Err(Error::Corrupt(format!(
-            "posting history disagrees with primary at {}: {:?}",
-            archive.commits,
-            audit.examples.first()
-        )));
-    }
+
+    let index = match (index_healthy, reconciliation) {
+        (true, Some(reconciliation)) => {
+            let replay_postings = reconciliation.finish()?;
+            loaded.index.add_replay(replay_postings)?;
+            let audit = posting::audit(&loaded.primary, &loaded.index, archive.commits, 1);
+            if !audit.consistent() {
+                return Err(Error::Corrupt(format!(
+                    "posting history disagrees with primary at {}: {:?}",
+                    archive.commits,
+                    audit.examples.first()
+                )));
+            }
+            loaded.index
+        }
+        _ => {
+            let reason = loaded.postings_fault.unwrap_or_else(|| "posting stream unavailable".to_owned());
+            Index::unavailable(reason)
+        }
+    };
+
     Ok(Recovered {
         primary: loaded.primary,
-        index: loaded.index,
+        index,
         manifest: loaded.manifest,
         archive,
     })

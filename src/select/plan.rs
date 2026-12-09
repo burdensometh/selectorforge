@@ -30,7 +30,7 @@ impl Plan {
         let mut known = BTreeMap::new();
         let mut physical = SearchWork::default();
         for term in expr.terms(namespace)? {
-            let batch = index.candidates(&term, seq);
+            let batch = index.candidates(&term, seq)?;
             physical.add(batch.work);
             terms.push(TermWork {
                 term: term.clone(),

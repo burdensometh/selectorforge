@@ -42,6 +42,7 @@ pub fn help() -> Json {
         "receipt SEQ",
         "flush",
         "compact",
+        "rebuild",
         "files",
         "inventory",
         "collect",
@@ -78,6 +79,7 @@ pub fn status(view: &ReadView) -> Json {
         ("wal_bytes", state.wal_bytes.into()),
         ("confirmed_bytes", state.wal_confirmed_bytes.into()),
         ("tail", state.tail.label().into()),
+        ("index_available", state.index_available.into()),
     ])
 }
 

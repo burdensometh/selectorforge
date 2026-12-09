@@ -28,6 +28,7 @@ pub enum Command {
     Write(Operation),
     Apply(PathBuf),
     Maintain(Maintenance),
+    Rebuild,
     Trim,
     Files,
     Inventory,
@@ -105,7 +106,7 @@ impl Invocation {
         };
         match (&self.command, point) {
             (Command::Write(_) | Command::Apply(_), Wal(_))
-            | (Command::Maintain(_), Segment(_)) => Ok(()),
+            | (Command::Maintain(_) | Command::Rebuild, Segment(_)) => Ok(()),
             _ => Err(Error::Input(format!("stop point {point} does not belong to this operation"))),
         }
     }
@@ -128,6 +129,7 @@ impl Command {
             }
             "flush" => only(args, Self::Maintain(Maintenance::Flush))?,
             "compact" => only(args, Self::Maintain(Maintenance::Compact))?,
+            "rebuild" => only(args, Self::Rebuild)?,
             "trim-tail" => only(args, Self::Trim)?,
             "files" => only(args, Self::Files)?,
             "inventory" => only(args, Self::Inventory)?,

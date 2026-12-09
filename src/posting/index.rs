@@ -29,9 +29,45 @@ pub struct CandidateSet {
 #[derive(Clone, Debug, Default)]
 pub struct Index {
     runs: Vec<Run>,
+    /// Set when the durable posting stream could not be read in full. Every
+    /// index-backed query then reports `Unavailable` instead of silently
+    /// answering from a partial or empty index.
+    fault: Option<String>,
 }
 
 impl Index {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self { runs: Vec::new(), fault: Some(reason.into()) }
+    }
+
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.fault.is_none()
+    }
+
+    /// Build a self-contained index from a canonical posting event sequence.
+    /// Used when rebuilding derived postings from the primary row history.
+    pub fn from_events(events: Vec<Event>) -> Result<Self> {
+        if events.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut events = events;
+        events.sort_unstable();
+        Ok(Self { runs: vec![Run::new(RunSource::Replay, events)?], fault: None })
+    }
+
+    pub(crate) fn available(&self) -> Result<()> {
+        match &self.fault {
+            None => Ok(()),
+            Some(reason) => Err(Error::Unavailable(format!(
+                "attribute index is unavailable: {reason}; rebuild the index"
+            ))),
+        }
+    }
+
     pub fn add_segment(&mut self, generation: u64, events: Vec<Event>) -> Result<()> {
         if self.runs.iter().any(|run| run.source() == RunSource::Segment(generation)) {
             return Err(Error::Corrupt(format!("duplicate posting run {generation}")));
@@ -65,7 +101,8 @@ impl Index {
         self.events().filter(move |event| event.seq > after && event.seq <= through)
     }
 
-    pub fn candidates(&self, term: &Term, seq: Sequence) -> CandidateSet {
+    pub fn candidates(&self, term: &Term, seq: Sequence) -> Result<CandidateSet> {
+        self.available()?;
         let mut candidates = CandidateSet::default();
         for run in &self.runs {
             let (events, additions) = run.candidates(term, seq, &mut candidates.keys);
@@ -76,10 +113,11 @@ impl Index {
             candidates.work.events += events;
             candidates.work.additions += additions;
         }
-        candidates
+        Ok(candidates)
     }
 
     pub fn membership(&self, term: &Term, seq: Sequence) -> Result<BTreeSet<Key>> {
+        self.available()?;
         let mut by_key = BTreeMap::<Key, (Sequence, Action)>::new();
         for run in &self.runs {
             for event in run.events_for(term).iter().filter(|event| event.seq <= seq) {

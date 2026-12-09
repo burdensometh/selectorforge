@@ -71,6 +71,7 @@ impl Index {
         after: Option<TraceAfter<'_>>,
         limit: usize,
     ) -> Result<TracePage<'a>> {
+        self.available()?;
         check_page_size(limit)?;
         if after.is_some_and(|after| after.key.namespace() != term.namespace()) {
             return Err(Error::Input("posting continuation belongs to another namespace".into()));
