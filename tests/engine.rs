@@ -3,7 +3,7 @@ use selectorforge::posting::Term;
 use selectorforge::primary::{Batch, Check, Fields, Key, KeyWindow, Operation, Row};
 use selectorforge::recovery::{Database, Maintenance};
 use selectorforge::segment::Side;
-use selectorforge::select::{Query, Walk, parse};
+use selectorforge::select::{Continuation, Query, Walk, parse};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -208,4 +208,214 @@ fn conditional_process_writers_and_readers_agree_on_commit() {
     let row = Row::new(key, Fields::default(), "plain").unwrap();
     batch.add(Operation::Put { row, check: Check::At(2) }).unwrap();
     assert_eq!(db.commit(&batch).unwrap().sequence, 3);
+}
+
+/// The continuation round-trips through the CLI: a single `find` emits a
+/// token; a fresh process can continue from that token alone, and the pages
+/// join into one complete result with no gaps or duplicates.
+#[test]
+fn continuation_resumes_across_processes_without_gaps_or_duplicates() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+
+    // Page through a selector one row at a time using only tokens.
+    let mut seen = Vec::new();
+    let first = dir.ok(&["find", "lab", "(eq color red)", "--limit", "1"]);
+    let mut token = extract(&first, "token").to_owned();
+    seen.extend(ids(&first));
+    let mut guard = 0;
+    loop {
+        let next = dir.ok(&["find", "--token", &token]);
+        seen.extend(ids(&next));
+        let following = extract(&next, "token").to_owned();
+        assert!(!following.is_empty(), "every page carries a next token");
+        let complete = next.contains("\"complete\":true");
+        token = following;
+        if complete {
+            break;
+        }
+        guard += 1;
+        assert!(guard < 10, "pagination should terminate");
+    }
+    assert!(!seen.is_empty());
+    assert_eq!(seen, ["a", "c"]);
+}
+
+/// A token minted at sequence 1 keeps returning the same view even after the
+/// reader's process exits, writers commit later data, and the store flushes
+/// and compacts. The result must not gain rows from newer data nor lose
+/// rows that the original view contained.
+#[test]
+fn continuation_keeps_its_view_across_writes_flush_and_compact() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+
+    let first = dir.ok(&["find", "lab", "(eq color red)", "--at", "1", "--limit", "1"]);
+    let mut token = extract(&first, "token").to_owned();
+    assert_eq!(ids(&first), ["a"]);
+
+    // Later writers publish revision2 and reshape the store on disk.
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+    dir.ok(&["compact"]);
+    dir.ok(&["collect"]);
+
+    // A separate process continues from the token alone.
+    let second = dir.ok(&["find", "--token", &token]);
+    assert!(second.contains("\"sequence\":1"));
+    assert_eq!(ids(&second), ["c"]);
+    token = extract(&second, "token").to_owned();
+    assert!(second.contains("\"complete\":true"));
+
+    // The finished token reports the same pinned view.
+    let last = dir.ok(&["find", "--token", &token]);
+    assert!(ids(&last).is_empty());
+    assert!(last.contains("\"complete\":true"));
+}
+
+/// A continuation is bound to the database that minted it. Another database
+/// with identical sequences and identical row keys must reject the token.
+#[test]
+fn continuation_is_rejected_by_a_different_database() {
+    let source = Arena::new();
+    source.ok(&["init"]);
+    source.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    source.ok(&["flush"]);
+    let page = source.ok(&["find", "lab", "(eq color red)", "--limit", "1"]);
+    let token = extract(&page, "token").to_owned();
+
+    // A second, independently initialized database receives the same rows
+    // and sequences.
+    let other = Arena::new();
+    other.ok(&["init"]);
+    other.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    other.ok(&["flush"]);
+    assert!(other.ok(&["find", "lab", "(eq color red)"]).contains("\"id\":\"a\""));
+
+    let rejected = other.run(&["find", "--token", &token]);
+    assert_eq!(rejected.status.code(), Some(3), "{}", String::from_utf8_lossy(&rejected.stderr));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("not minted by this database"));
+}
+
+/// Supplying a namespace or selector that differs from the credential is an
+/// explicit conflict, not a silently different query.
+#[test]
+fn continuation_rejects_divergent_namespace_or_selector() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+    let page = dir.ok(&["find", "lab", "(eq color red)", "--limit", "1"]);
+    let token = extract(&page, "token").to_owned();
+
+    let wrong_namespace = dir.run(&["find", "annex", "(eq color red)", "--token", &token]);
+    assert_eq!(wrong_namespace.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong_namespace.stderr).contains("scoped to namespace"));
+
+    let wrong_selector = dir.run(&["find", "lab", "(eq color blue)", "--token", &token]);
+    assert_eq!(wrong_selector.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong_selector.stderr).contains("selector differs"));
+
+    // Repeating the original namespace and selector is accepted.
+    let exact = dir.ok(&["find", "lab", "(eq color red)", "--token", &token]);
+    assert_eq!(ids(&exact), ["c"]);
+}
+
+/// A durable token can reopen a walk inside a fresh serve session.
+#[test]
+fn walk_token_survives_session_restart() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+
+    let session = format!(
+        "walk-open\tw\tlab\t(eq color red)\t--limit\t1\nwalk-step\tw\nwalk-token\tw\nquit\n"
+    );
+    let output = run_serve(&dir, &session);
+    let token = extract_last(&output, "token").to_owned();
+    assert!(output.contains("\"id\":\"a\"") || output.contains("\"ids\":[\"a\"]"));
+
+    // The reading process is gone; a new session resumes from the token.
+    let resumed = run_serve(&dir, &format!("walk-resume\tr\t{token}\nwalk-step\tr\nquit\n"));
+    assert!(resumed.contains("\"ids\":[\"c\"]"), "{resumed}");
+    assert!(resumed.contains("\"complete\":true"));
+}
+
+fn run_serve(dir: &Arena, input: &str) -> String {
+    use std::io::Write;
+    let mut child = dir.command();
+    child.arg("serve");
+    child.stdin(std::process::Stdio::piped());
+    child.stdout(std::process::Stdio::piped());
+    child.stderr(std::process::Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn extract<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle).unwrap_or_else(|| panic!("missing {key} in {json}")) + needle.len();
+    let end = json[start..].find('"').unwrap();
+    &json[start..start + end]
+}
+
+fn extract_last<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":\"");
+    let start = json.rfind(&needle).unwrap_or_else(|| panic!("missing {key} in {json}")) + needle.len();
+    let end = json[start..].find('"').unwrap();
+    &json[start..start + end]
+}
+
+fn ids(json: &str) -> Vec<String> {
+    // Extract row ids from a find response's `rows` array.
+    let field = "\"id\":\"";
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(index) = rest.find(field) {
+        let start = index + field.len();
+        let end = rest[start..].find('"').unwrap();
+        out.push(rest[start..start + end].to_owned());
+        rest = &rest[start + end..];
+    }
+    out
+}
+
+/// The in-process API seals and opens continuations, rejects tampering, and
+/// refuses a credential from a different database.
+#[test]
+fn continuation_round_trips_and_detects_tampering() {
+    let dir = Arena::new();
+    let db = Database::initialize(&dir.0).unwrap();
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+
+    let view = db.snapshot().unwrap();
+    let identity = db.identity().unwrap();
+    let walk = Walk::new(view.clone(), red(), 1).unwrap();
+    let token = walk.continuation(&identity).unwrap().encode(&identity).unwrap();
+    let opened = Continuation::decode(&token, &identity).unwrap();
+    assert_eq!(opened.snapshot, 1);
+    assert_eq!(opened.namespace, "lab");
+    assert_eq!(opened.limit, 1);
+
+    // Flip one payload character; the seal must reject it.
+    let mut bytes = token.clone().into_bytes();
+    let position = bytes.len() - 3;
+    bytes[position] = if bytes[position] == b'0' { b'1' } else { b'0' };
+    let tampered = String::from_utf8(bytes).unwrap();
+    assert!(Continuation::decode(&tampered, &identity).is_err());
+
+    // A different database has a different identity, so it refuses the token.
+    let other_dir = Arena::new();
+    let other = Database::initialize(&other_dir.0).unwrap();
+    let other_identity = other.identity().unwrap();
+    assert!(Continuation::decode(&token, &other_identity).is_err());
+    assert!(other_identity.id() != identity.id());
 }

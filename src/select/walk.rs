@@ -1,6 +1,6 @@
-use super::{Page, Query, QueryStats};
+use super::{Continuation, Page, Query, QueryStats};
 use crate::primary::{Key, Version, check_page_size};
-use crate::recovery::ReadView;
+use crate::recovery::{DatabaseIdentity, ReadView};
 use crate::{Result, Sequence};
 
 #[derive(Clone, Debug)]
@@ -37,6 +37,40 @@ impl Walk {
     pub fn new(view: ReadView, query: Query, limit: usize) -> Result<Self> {
         check_page_size(limit)?;
         Ok(Self { view, query, limit, pages: 0, rows: 0, last: None, complete: false })
+    }
+
+    /// Re-open a walk from a continuation credential.
+    ///
+    /// The credential alone determines the view, query, page size and next
+    /// position. The caller's `view` must still be capable of exposing the
+    /// credential's snapshot; writes, flushes and compactions performed after
+    /// the credential was minted do not change the result.
+    pub fn resume(continuation: Continuation, view: ReadView) -> Result<Self> {
+        let query = continuation.query()?;
+        check_page_size(continuation.limit)?;
+        Ok(Self {
+            view,
+            query,
+            limit: continuation.limit,
+            pages: continuation.pages,
+            rows: continuation.rows,
+            last: continuation.last.clone(),
+            complete: continuation.complete,
+        })
+    }
+
+    /// Capture the full state of this walk as a durable credential.
+    pub fn continuation(&self, identity: &DatabaseIdentity) -> Result<Continuation> {
+        Continuation::new(
+            identity,
+            self.view.sequence(),
+            &self.query,
+            self.limit,
+            self.pages,
+            self.rows,
+            self.last.clone(),
+            self.complete,
+        )
     }
 
     pub fn state(&self) -> WalkState {

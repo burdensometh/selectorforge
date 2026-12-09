@@ -1,3 +1,4 @@
+mod continuation;
 mod engine;
 mod expression;
 mod parser;
@@ -5,6 +6,7 @@ mod plan;
 mod slices;
 mod walk;
 
+pub use continuation::Continuation;
 pub use engine::{Count, Page, Query, QueryStats};
 pub use expression::{Expression, MAX_DEPTH, MAX_NODES};
 pub use parser::parse;

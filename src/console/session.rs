@@ -62,7 +62,9 @@ impl Session<'_> {
                 let view = self.current_view().cloned();
                 self.walks.open(args, self.database, view.as_ref())?
             }
-            "walk-step" => self.walks.step(args)?,
+            "walk-resume" => self.walks.resume(args, self.database)?,
+            "walk-step" => self.walks.step(args, self.database)?,
+            "walk-token" => self.walks.token(args, self.database)?,
             "walk-close" => self.walks.close(args)?,
             "walks" if args.is_empty() => self.walks.list(),
             "live" if args.is_empty() => {

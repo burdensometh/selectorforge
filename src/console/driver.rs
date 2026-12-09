@@ -3,6 +3,7 @@ use super::json::Json;
 use super::{ingest, render, session};
 use selectorforge::primary::Batch;
 use selectorforge::recovery::{Database, Maintenance, ReadView, StopPoint};
+use selectorforge::select::{Continuation, Query, Walk};
 use selectorforge::{Error, Result, Sequence};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -79,12 +80,40 @@ pub fn execute(
                 Some(sequence) => view.at(sequence)?,
                 None => view,
             };
-            read(operation, &view)
+            read(database, operation, &view, base.is_some())
+        }
+        Command::WalkOpen { at, query, limit } => {
+            let view = match base {
+                Some(view) => view.clone(),
+                None => database.snapshot()?,
+            };
+            let view = match at {
+                Some(sequence) => view.at(sequence)?,
+                None => view,
+            };
+            let identity = database.identity()?;
+            let walk = Walk::new(view, query, limit)?;
+            let continuation = walk.continuation(&identity)?;
+            let token = continuation.encode(&identity)?;
+            Ok(render::walk_open(&token, continuation.snapshot, walk.state()))
+        }
+        Command::WalkStep { token, expected } => {
+            let identity = database.identity()?;
+            let continuation = Continuation::decode(&token, &identity)?;
+            if let Some((namespace, selector)) = expected {
+                continuation.expect(&namespace, &selector)?;
+            }
+            let view = database.snapshot_at(continuation.snapshot)?;
+            let mut walk = Walk::resume(continuation, view)?;
+            let page = walk.step()?;
+            let next = walk.continuation(&identity)?;
+            let next_token = next.encode(&identity)?;
+            Ok(render::walk_step(&next_token, page))
         }
     }
 }
 
-fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
+fn read(database: &Database, command: ReadCommand, view: &ReadView, pinned: bool) -> Result<Json> {
     let seq = view.sequence();
     match command {
         ReadCommand::Status => Ok(render::status(view)),
@@ -100,7 +129,10 @@ fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
             let page = view.rows(&window, limit)?;
             Ok(render::rows(seq, page))
         }
-        ReadCommand::Find { query, limit } => Ok(render::page(query.page(view, limit)?)),
+        ReadCommand::Find { query, selector, check, limit, token } => {
+            let _ = selector;
+            find(database, view, query, check, limit, token, pinned)
+        }
         ReadCommand::Count(query) => Ok(render::count(query.count(view)?)),
         ReadCommand::Explain(query) => Ok(render::explain(seq, query.plan(view)?)),
         ReadCommand::Verify => Ok(render::audit(view.audit(16))),
@@ -122,6 +154,60 @@ fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
             Ok(render::members(seq, &term, keys))
         }
     }
+}
+
+fn find(
+    database: &Database,
+    view: &ReadView,
+    query: Query,
+    check: Option<(String, String)>,
+    limit: usize,
+    token: Option<String>,
+    pinned: bool,
+) -> Result<Json> {
+    let identity = database.identity()?;
+    if let Some(token) = token {
+        // Resuming from a continuation: the credential, not the caller,
+        // supplies the view, namespace, selector, window and page size.
+        let continuation = Continuation::decode(&token, &identity)?;
+        if let Some((namespace, selector)) = check {
+            // The caller repeated a namespace and selector; both must match.
+            continuation.expect(&namespace, &selector)?;
+        }
+        if pinned && continuation.snapshot > view.sequence() {
+            return Err(Error::Conflict(
+                "continuation snapshot is above the selected pin".into(),
+            ));
+        }
+        let pinned_view = database.snapshot_at(continuation.snapshot)?;
+        let active = continuation.next_query()?;
+        let page = active.page(&pinned_view, continuation.limit)?;
+        let mut next = continuation.clone();
+        let last = page
+            .rows
+            .iter()
+            .filter_map(|version| version.row.as_ref().map(|row| row.key.id()))
+            .last()
+            .map(str::to_owned);
+        next.advance(last.as_deref(), page.rows.len(), page.resume_after.is_none());
+        let next_token = next.encode(&identity)?;
+        return Ok(render::find_page(page, Some(next_token), &next));
+    }
+
+    let page = query.page(view, limit)?;
+    let mut next = Continuation::mint(&identity, view, &query, limit)?;
+    if let Some((namespace, selector)) = check {
+        next.expect(&namespace, &selector)?;
+    }
+    let last = page
+        .rows
+        .iter()
+        .filter_map(|version| version.row.as_ref().map(|row| row.key.id()))
+        .last()
+        .map(str::to_owned);
+    next.advance(last.as_deref(), page.rows.len(), page.resume_after.is_none());
+    let next_token = next.encode(&identity)?;
+    Ok(render::find_page(page, Some(next_token), &next))
 }
 
 fn ledger(database: &Database, after: Sequence, limit: usize) -> Result<Json> {

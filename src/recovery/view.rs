@@ -64,6 +64,10 @@ impl ReadView {
         self.seq
     }
 
+    pub fn head(&self) -> Sequence {
+        self.state.archive.commits
+    }
+
     pub fn status(&self) -> Status {
         Status::from_state(&self.state)
     }

@@ -47,6 +47,18 @@ impl KeyWindow {
         &self.namespace
     }
 
+    pub fn key_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn after_key(&self) -> Option<&str> {
+        self.after.as_deref()
+    }
+
+    pub fn before_key(&self) -> Option<&str> {
+        self.end.as_deref()
+    }
+
     pub fn contains(&self, key: &Key) -> bool {
         key.namespace() == self.namespace
             && key.id().starts_with(&self.prefix)

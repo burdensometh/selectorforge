@@ -18,6 +18,10 @@ impl Encoder {
         self.bytes.extend(value.to_le_bytes());
     }
 
+    pub(crate) fn bytes(&mut self, value: &[u8]) {
+        self.bytes.extend_from_slice(value);
+    }
+
     pub(crate) fn sized(&mut self, size: usize) -> Result<()> {
         self.u32(u32::try_from(size).map_err(|_| Error::Limit("record too long".into()))?);
         Ok(())

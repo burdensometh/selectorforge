@@ -1,9 +1,10 @@
+use super::identity::DatabaseIdentity;
 use super::locks::DirectoryLock;
 use super::{ReadView, replay};
 use crate::journal::{Archive, Boundary, CommitReceipt, Journal, Transaction};
 use crate::primary::Batch;
 use crate::segment::{Layout, Manifest, PhysicalFile, PublishBoundary};
-use crate::{Error, Result};
+use crate::{Error, Result, Sequence};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,11 +100,34 @@ impl Database {
             }
             Err(error) => return Err(Error::io("stat manifest", &database.layout.manifest_path(), error)),
         }
+        DatabaseIdentity::ensure(root)?;
         Ok(database)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Self {
         Self::at(root.as_ref())
+    }
+
+    /// The stable identity of this database directory, created on demand.
+    ///
+    /// Continuations embed this identifier and are sealed with its key. Two
+    /// databases never share an identity, so a credential from one database is
+    /// rejected by the other even if both hold identical sequences and keys.
+    pub fn identity(&self) -> Result<DatabaseIdentity> {
+        match DatabaseIdentity::load(&self.root) {
+            Ok(identity) => Ok(identity),
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                // Serialize first-time creation against other writers.
+                let _guard = self.lock().exclusive()?;
+                DatabaseIdentity::ensure(&self.root)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Capture the latest committed view and its pinned snapshot.
+    pub fn snapshot_at(&self, sequence: Sequence) -> Result<ReadView> {
+        self.snapshot()?.at(sequence)
     }
 
     pub fn root(&self) -> &Path {

@@ -30,6 +30,9 @@ pub fn help() -> Json {
         "history NS ID [--at SEQ] [--before-seq SEQ] [--limit N]",
         "rows NS [--at SEQ] [--prefix ID] [--after ID] [--before ID] [--limit N]",
         "find NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID] [--limit N]",
+        "find [NS SELECTOR] --token TOKEN",
+        "walk-open NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID] [--limit N]",
+        "walk-step TOKEN [NS SELECTOR]",
         "count NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID]",
         "explain NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID]",
         "members NS FIELD VALUE [--at SEQ]",
@@ -115,12 +118,46 @@ pub fn rows(seq: Sequence, page: PrimaryPage<'_>) -> Json {
     ])
 }
 
-pub fn page(page: Page<'_>) -> Json {
+pub fn find_page(page: Page<'_>, token: Option<String>, continuation: &selectorforge::select::Continuation) -> Json {
+    let rows = page.rows.into_iter().map(version_json);
     response("find", [
         ("sequence", page.snapshot.into()),
-        ("rows", Json::array(page.rows.into_iter().map(version_json))),
+        ("rows", Json::array(rows)),
         ("next_after", page.resume_after.into()),
+        ("token", token.into()),
+        ("walk", continuation_json(continuation)),
         ("stats", stats(page.stats)),
+    ])
+}
+
+pub fn walk_open(token: &str, snapshot: Sequence, state: selectorforge::select::WalkState) -> Json {
+    response("walk-open", [
+        ("token", token.into()),
+        ("snapshot", snapshot.into()),
+        ("walk", walk_state(&state)),
+    ])
+}
+
+pub fn walk_step(token: &str, page: selectorforge::select::WalkPage) -> Json {
+    response("walk-step", [
+        ("token", token.into()),
+        ("walk", walk_state(&page.state)),
+        ("ids", Json::array(page.keys.iter().map(|key| Json::from(key.id())) )),
+        ("rows", Json::array(page.versions.iter().map(version_json))),
+        ("remaining", page.remaining.into()),
+        ("stats", stats(page.stats)),
+    ])
+}
+
+fn continuation_json(continuation: &selectorforge::select::Continuation) -> Json {
+    Json::object([
+        ("snapshot", continuation.snapshot.into()),
+        ("namespace", continuation.namespace.clone().into()),
+        ("selector", continuation.selector().into()),
+        ("pages", continuation.pages.into()),
+        ("rows", continuation.rows.into()),
+        ("last", continuation.last.clone().into()),
+        ("complete", continuation.complete.into()),
     ])
 }
 
@@ -295,9 +332,9 @@ pub fn walk_state(state: &selectorforge::select::WalkState) -> Json {
     ])
 }
 
-pub fn walk_page(name: &str, page: selectorforge::select::WalkPage) -> Json {
-    response("walk-step", [
+pub fn walk_page(name: &str, token: &str, page: selectorforge::select::WalkPage) -> Json {    response("walk-step", [
         ("name", name.into()),
+        ("token", token.into()),
         ("walk", walk_state(&page.state)),
         ("ids", Json::array(page.keys.iter().map(|key| Json::from(key.id())))),
         ("rows", Json::array(page.versions.iter().map(version_json))),

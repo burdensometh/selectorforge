@@ -35,6 +35,8 @@ pub enum Command {
     Ledger { after: Sequence, limit: usize },
     Receipt(Sequence),
     Read { at: Option<Sequence>, operation: ReadCommand },
+    WalkOpen { at: Option<Sequence>, query: Query, limit: usize },
+    WalkStep { token: String, expected: Option<(String, String)> },
 }
 
 pub enum ReadCommand {
@@ -42,7 +44,7 @@ pub enum ReadCommand {
     Get(Key),
     History { key: Key, before: Option<Sequence>, limit: usize },
     Rows { window: KeyWindow, limit: usize },
-    Find { query: Query, limit: usize },
+    Find { query: Query, selector: Option<String>, check: Option<(String, String)>, limit: usize, token: Option<String> },
     Count(Query),
     Explain(Query),
     Membership(Term),
@@ -162,9 +164,29 @@ impl Command {
                 Self::Read { at: options.at, operation }
             }
             "rows" | "find" | "count" | "explain" => Self::select(command, args)?,
+            "walk-open" => Self::walk_open(args)?,
+            "walk-step" => Self::walk_step(args)?,
             _ => return Err(Error::Input(format!("unknown command {command:?}"))),
         };
         Ok(choice)
+    }
+
+    fn walk_open(args: &[String]) -> Result<Self> {
+        let (namespace, rest) = value(args, "walk-open namespace")?;
+        let (expression, rest) = value(rest, "walk-open selector")?;
+        let options = ReadOptions::parse(rest, &["--at", "--prefix", "--after", "--before", "--limit"])?;
+        let query = Query::new(options.window(namespace)?, parse(expression)?)?;
+        Ok(Self::WalkOpen { at: options.at, query, limit: options.limit })
+    }
+
+    fn walk_step(args: &[String]) -> Result<Self> {
+        let (token, rest) = value(args, "walk-step continuation")?;
+        let expected = match rest {
+            [] => None,
+            [namespace, selector] => Some((namespace.clone(), selector.clone())),
+            _ => return Err(Error::Input("walk-step accepts TOKEN [NS SELECTOR]".into())),
+        };
+        Ok(Self::WalkStep { token: token.to_owned(), expected })
     }
 
     fn key(command: &str, args: &[String]) -> Result<Self> {
@@ -225,28 +247,83 @@ impl Command {
     }
 
     fn select(command: &str, args: &[String]) -> Result<Self> {
+        if command == "find" {
+            if let Some(rest) = args.strip_prefix(&["--token".to_owned()][..]) {
+                return Self::find_resume(rest);
+            }
+        }
         let (namespace, rest) = value(args, command)?;
-        let (expression, rest) = if command == "rows" {
-            (Expression::All, rest)
+        let (expression_source, rest) = if command == "rows" {
+            ("all", rest)
         } else {
-            let (expression, rest) = value(rest, "selector expression")?;
-            (parse(expression)?, rest)
+            value(rest, "selector expression")?
         };
+        let expression = if command == "rows" { Expression::All } else { parse(expression_source)? };
 
         let mut allowed = vec!["--at", "--prefix", "--after", "--before"];
         if matches!(command, "find" | "rows") {
             allowed.push("--limit");
         }
+        if command == "find" {
+            allowed.push("--token");
+        }
         let options = ReadOptions::parse(rest, &allowed)?;
+        if command == "find" && options.token.is_some() {
+            // A continuation carries its own view, window and page size. The
+            // caller may only restate the namespace and selector, and those
+            // must match; any other window option is refused rather than
+            // silently ignored.
+            if options.after.is_some()
+                || options.before.is_some()
+                || options.prefix.is_some()
+                || options.at.is_some()
+                || rest.iter().any(|option| option == "--limit")
+            {
+                return Err(Error::Input(
+                    "continue a find with --token and its namespace/selector only".into(),
+                ));
+            }
+        }
         let window = options.window(namespace)?;
         let operation = match command {
             "rows" => ReadCommand::Rows { window, limit: options.limit },
-            "find" => ReadCommand::Find { query: Query::new(window, expression)?, limit: options.limit },
+            "find" => ReadCommand::Find {
+                query: Query::new(window, expression)?,
+                selector: Some(expression_source.to_owned()),
+                check: Some((namespace.to_owned(), expression_source.to_owned())),
+                limit: options.limit,
+                token: options.token.map(str::to_owned),
+            },
             "count" => ReadCommand::Count(Query::new(window, expression)?),
             "explain" => ReadCommand::Explain(Query::new(window, expression)?),
             _ => unreachable!("select dispatch"),
         };
         Ok(Self::Read { at: options.at, operation })
+    }
+
+    fn find_resume(rest: &[String]) -> Result<Self> {
+        let (token, tail) = value(rest, "--token")?;
+        // The only thing a caller may add is a namespace/selector pair to
+        // check against the credential; anything else is refused.
+        let check = match tail {
+            [] => None,
+            [namespace, selector] if !namespace.starts_with("--") && !selector.starts_with("--") => {
+                Some((namespace.clone(), selector.clone()))
+            }
+            _ => return Err(Error::Input("find --token accepts TOKEN [NS SELECTOR] only".into())),
+        };
+        // A token carries the namespace, selector, window and page size; the
+        // driver verifies the credential and reconstructs the real query.
+        Ok(Self::Read {
+            at: None,
+            operation: ReadCommand::Find {
+                query: Query::new(KeyWindow::new("resume")?, Expression::All)?,
+                selector: None,
+                check,
+                limit: DEFAULT_PAGE,
+                token: Some(token.to_owned()),
+            },
+        })
     }
 }
 
@@ -258,6 +335,7 @@ struct ReadOptions<'a> {
     after_seq: Sequence,
     before_seq: Option<Sequence>,
     limit: usize,
+    token: Option<&'a str>,
 }
 
 impl<'a> ReadOptions<'a> {
@@ -270,6 +348,7 @@ impl<'a> ReadOptions<'a> {
             after_seq: 0,
             before_seq: None,
             limit: DEFAULT_PAGE,
+            token: None,
         };
         let mut used = Vec::new();
         while let Some((option, rest)) = args.split_first() {
@@ -291,6 +370,7 @@ impl<'a> ReadOptions<'a> {
                 "--before" => options.before = Some(value),
                 "--prefix" => options.prefix = Some(value),
                 "--limit" => options.limit = limit(value)?,
+                "--token" => options.token = Some(value),
                 _ => unreachable!("read option dispatch"),
             }
         }
