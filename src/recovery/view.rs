@@ -84,6 +84,27 @@ impl ReadView {
         &self.state.index
     }
 
+    /// Returns the sequence of the commit that reverted `target`, if a revert
+    /// of `target` is visible at this view's sequence.
+    pub fn revert_of(&self, target: Sequence) -> Option<Sequence> {
+        self.state
+            .reverts
+            .get(&target)
+            .copied()
+            .filter(|revert| *revert <= self.seq)
+    }
+
+    /// Lists `(target, revert)` pairs whose revert commit is visible at this
+    /// view's sequence.
+    pub fn reverts(&self) -> impl Iterator<Item = (Sequence, Sequence)> + '_ {
+        let seq = self.seq;
+        self.state
+            .reverts
+            .iter()
+            .filter(move |&(_, &revert)| revert <= seq)
+            .map(|(&target, &revert)| (target, revert))
+    }
+
     pub fn get(&self, key: &Key) -> Option<&Version> {
         self.state.primary.at(key, self.seq)
     }

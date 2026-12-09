@@ -1,9 +1,10 @@
 use super::locks::DirectoryLock;
+use super::revert::{self, RevertOutcome};
 use super::{ReadView, replay};
 use crate::journal::{Archive, Boundary, CommitReceipt, Journal, Transaction};
 use crate::primary::Batch;
 use crate::segment::{Layout, Manifest, PhysicalFile, PublishBoundary};
-use crate::{Error, Result};
+use crate::{Error, Result, Sequence};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,6 +135,69 @@ impl Database {
         let prepared = batch.prepare(&state.primary, state.archive.commits)?;
         let transaction = Transaction::new(&state.primary, prepared, state.archive.commits)?;
         self.journal.append(state.archive, &transaction, |boundary| observer(StopPoint::Wal(boundary)))
+    }
+
+    /// Atomically reverts one earlier commit.
+    ///
+    /// The revert is a new compensating commit appended after the current head;
+    /// historical read views keep seeing the original commit unchanged. The
+    /// compensating body records which commit it undoes, so re-running a
+    /// revert request after a lost receipt is recognized and returns the
+    /// existing receipt instead of writing again. Any row touched by the
+    /// target that has a later version, or whose live row no longer matches
+    /// the target's result, causes the whole revert to be rejected as a
+    /// conflict with every row left as-is.
+    pub fn revert(&self, target: Sequence) -> Result<RevertOutcome> {
+        self.revert_observed(target, |_| Ok(()))
+    }
+
+    pub fn revert_observed(
+        &self,
+        target: Sequence,
+        mut observer: impl FnMut(StopPoint) -> Result<()>,
+    ) -> Result<RevertOutcome> {
+        let _guard = self.lock().exclusive()?;
+        let state = replay::load(&self.layout, &self.journal)?;
+
+        if let Some(&existing) = state.reverts.get(&target) {
+            let (transaction, receipt) = self.journal.receipt(existing)?.ok_or_else(|| {
+                Error::Corrupt(format!("revert commit {existing} is missing from the sealed WAL"))
+            })?;
+            return Ok(RevertOutcome {
+                target,
+                sequence: existing,
+                receipt,
+                changes: transaction.rows.changes.len(),
+                already: true,
+            });
+        }
+
+        if target == 0 || target > state.archive.commits {
+            return Err(Error::Unavailable(format!(
+                "no sealed commit at sequence {target}"
+            )));
+        }
+        let stored = self.journal.receipt(target)?;
+        let Some((transaction, _)) = stored else {
+            return Err(Error::Unavailable(format!(
+                "no sealed commit at sequence {target}"
+            )));
+        };
+        if transaction.reverts.is_some() {
+            return Err(Error::Conflict(format!(
+                "commit {target} is itself a revert; produce a fresh compensating commit instead"
+            )));
+        }
+
+        let prepared = revert::prepare(&state.primary, &transaction, state.archive.commits)?;
+        let head = state.archive.commits;
+        let compensating = Transaction::revert(&state.primary, prepared, head, target)?;
+        let changes = compensating.rows.changes.len();
+        let sequence = compensating.sequence();
+        let receipt = self.journal.append(state.archive, &compensating, |boundary| {
+            observer(StopPoint::Wal(boundary))
+        })?;
+        Ok(RevertOutcome { target, sequence, receipt, changes, already: false })
     }
 
     pub fn maintain(&self, action: Maintenance) -> Result<Manifest> {

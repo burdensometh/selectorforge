@@ -44,6 +44,12 @@ impl Arena {
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap()
     }
+
+    fn write_batch(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, body).unwrap();
+        path
+    }
 }
 
 impl Drop for Arena {
@@ -208,4 +214,203 @@ fn conditional_process_writers_and_readers_agree_on_commit() {
     let row = Row::new(key, Fields::default(), "plain").unwrap();
     batch.add(Operation::Put { row, check: Check::At(2) }).unwrap();
     assert_eq!(db.commit(&batch).unwrap().sequence, 3);
+}
+
+#[test]
+fn revert_restores_new_overwrite_and_delete_atomically() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+    let db = Database::open(&dir.0);
+
+    // Before reverting, seq 2 has overwritten a, deleted c, and created d.
+    let moved = dir.ok(&["get", "lab", "a"]);
+    assert!(moved.contains("\"body\":\"alpha moved\""));
+    assert!(dir.ok(&["find", "lab", "(eq color red)"]).contains("\"id\":\"d\""));
+
+    let reverted = dir.ok(&["revert", "2"]);
+    assert!(reverted.contains("\"target\":2"));
+    assert!(reverted.contains("\"already\":false"));
+    assert!(reverted.contains("\"reverted\":true"));
+
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.sequence(), 3);
+
+    // a is restored to its pre-2 content and attributes.
+    let alpha = dir.ok(&["get", "lab", "a"]);
+    assert!(alpha.contains("\"body\":\"alpha original\""));
+    assert!(alpha.contains("\"red\""));
+    assert!(alpha.contains("\"amber\""));
+    // c is resurrected and d is removed.
+    let gamma = dir.ok(&["get", "lab", "c"]);
+    assert!(gamma.contains("\"body\":\"gamma\""));
+    let delta = dir.ok(&["get", "lab", "d"]);
+    assert!(delta.contains("\"row\":null"));
+    // Unrelated rows are untouched.
+    assert!(dir.ok(&["get", "lab", "b"]).contains("\"body\":\"beta\""));
+
+    // The original commit keeps its historical read view.
+    let historical = db.snapshot().unwrap().at(2).unwrap();
+    assert_eq!(keys(&red().page(&historical, 10).unwrap()), ["d"]);
+    let before = db.snapshot().unwrap().at(1).unwrap();
+    assert_eq!(keys(&red().page(&before, 10).unwrap()), ["a", "c"]);
+    assert_eq!(keys(&red().page(&view, 10).unwrap()), ["a", "c"]);
+
+    // Primary and posting streams stay consistent after the revert.
+    assert!(view.audit(4).consistent());
+    let report = view.reconcile_membership("lab", [term("lab", "red")], 4).unwrap();
+    assert!(report.consistent());
+
+    // The revert relation survives a full reopen and is queryable.
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(reopened.revert_of(2), Some(3));
+    assert!(dir.ok(&["reverts"]).contains("\"target\":2"));
+    assert!(dir.ok(&["ledger"]).contains("\"reverts\":2"));
+}
+
+#[test]
+fn revert_rejects_any_touched_row_with_a_later_update() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+
+    // A later update touches one row (d) that commit 2 also touched.
+    let later = dir.write_batch("later.tsv", "put\tlab\td\t@2\tdelta later\tcolor=green\n");
+    dir.ok(&["apply", later.to_str().unwrap()]);
+    let head_before = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(head_before.sequence(), 3);
+
+    let conflict = dir.run(&["revert", "2"]);
+    assert_eq!(conflict.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&conflict.stderr);
+    assert!(message.contains("cannot revert commit 2"), "{message}");
+
+    // Every row the target touched is left exactly as it was.
+    let after = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(after.sequence(), 3);
+    assert_eq!(after.archive(), head_before.archive());
+    assert!(dir.ok(&["get", "lab", "a"]).contains("\"body\":\"alpha moved\""));
+    assert!(dir.ok(&["get", "lab", "c"]).contains("\"row\":null"));
+    assert!(dir.ok(&["get", "lab", "d"]).contains("\"body\":\"delta later\""));
+    assert!(dir.ok(&["get", "lab", "d"]).contains("\"green\""));
+    assert_eq!(after.revert_of(2), None);
+
+    // Unrelated rows can still be written independently.
+    dir.ok(&["put", "lab", "e", "missing", "epsilon", "color=blue"]);
+    assert_eq!(Database::open(&dir.0).snapshot().unwrap().sequence(), 4);
+}
+
+#[test]
+fn revert_is_atomic_across_wal_stop_points() {
+    for (point, committed) in [
+        ("partial-body", false),
+        ("body-synced", false),
+        ("partial-seal", false),
+        ("seal-synced", true),
+    ] {
+        let dir = Arena::new();
+        dir.ok(&["init"]);
+        dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+        dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+
+        let stop = dir.run(&["--stop", point, "revert", "2"]);
+        assert_eq!(stop.status.code(), Some(86), "{}", String::from_utf8_lossy(&stop.stderr));
+        let db = Database::open(&dir.0);
+        let view = db.snapshot().unwrap();
+        if committed {
+            assert_eq!(view.sequence(), 3);
+            assert_eq!(view.revert_of(2), Some(3));
+            assert!(dir.ok(&["get", "lab", "a"]).contains("\"body\":\"alpha original\""));
+        } else {
+            assert_eq!(view.sequence(), 2);
+            assert_eq!(view.revert_of(2), None);
+            assert!(dir.ok(&["get", "lab", "a"]).contains("\"body\":\"alpha moved\""));
+        }
+
+        // After trimming any incomplete tail, a fresh revert succeeds exactly
+        // once and the original historical view is preserved.
+        db.trim_tail().unwrap();
+        let out = dir.ok(&["revert", "2"]);
+        if committed {
+            assert!(out.contains("\"already\":true"));
+        } else {
+            assert!(out.contains("\"already\":false"));
+            assert_eq!(Database::open(&dir.0).snapshot().unwrap().sequence(), 3);
+        }
+        let reverted = Database::open(&dir.0).snapshot().unwrap();
+        assert_eq!(reverted.revert_of(2), Some(3));
+        assert_eq!(keys(&red().page(&reverted.at(2).unwrap(), 10).unwrap()), ["d"]);
+        assert_eq!(keys(&red().page(&reverted, 10).unwrap()), ["a", "c"]);
+    }
+}
+
+#[test]
+fn revert_survives_segment_publication_and_compaction() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["flush"]);
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+    dir.ok(&["revert", "2"]);
+    dir.ok(&["flush"]);
+    dir.ok(&["compact"]);
+    dir.ok(&["collect"]);
+
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(reopened.sequence(), 3);
+    assert_eq!(reopened.revert_of(2), Some(3));
+    assert!(reopened.audit(4).consistent());
+    assert_eq!(keys(&red().page(&reopened, 10).unwrap()), ["a", "c"]);
+    assert_eq!(keys(&red().page(&reopened.at(2).unwrap(), 10).unwrap()), ["d"]);
+    // Idempotency is rebuilt from the sealed WAL after compaction too.
+    assert!(dir.ok(&["revert", "2"]).contains("\"already\":true"));
+    assert_eq!(Database::open(&dir.0).snapshot().unwrap().sequence(), 3);
+}
+
+#[test]
+fn reverting_twice_is_idempotent_even_after_reopen() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["apply", fixture("revision1.tsv").to_str().unwrap()]);
+    dir.ok(&["apply", fixture("revision2.tsv").to_str().unwrap()]);
+
+    let first = dir.ok(&["revert", "2"]);
+    assert!(first.contains("\"already\":false"));
+    let sequence = Database::open(&dir.0).snapshot().unwrap().sequence();
+    assert_eq!(sequence, 3);
+
+    // Simulate a lost receipt: drop the in-memory handle and reopen.
+    drop(Database::open(&dir.0));
+    let before = Database::open(&dir.0).snapshot().unwrap();
+    let second = dir.ok(&["revert", "2"]);
+    assert!(second.contains("\"already\":true"));
+    assert!(second.contains("\"sequence\":3"));
+    let after = Database::open(&dir.0).snapshot().unwrap();
+    assert_eq!(after.archive(), before.archive());
+    assert_eq!(after.sequence(), 3);
+    assert!(dir.ok(&["revert", "2"]).contains("\"already\":true"));
+
+    // A distinct target on an untouched history still writes a distinct
+    // compensating commit.
+    let other = Arena::new();
+    other.ok(&["init"]);
+    other.ok(&["put", "lab", "x", "missing", "one", "color=red"]);
+    other.ok(&["put", "lab", "y", "missing", "two", "color=blue"]);
+    let first = other.ok(&["revert", "1"]);
+    assert!(first.contains("\"already\":false"));
+    other.ok(&["revert", "2"]);
+    assert!(other.ok(&["reverts"]).contains("\"target\":1"));
+    assert!(other.ok(&["reverts"]).contains("\"target\":2"));
+    let two = Database::open(&other.0).snapshot().unwrap();
+    assert_eq!(two.revert_of(1), Some(3));
+    assert_eq!(two.revert_of(2), Some(4));
+    assert_eq!(two.sequence(), 4);
+
+    // A revert commit cannot itself be reverted; the idempotent relation for
+    // the original target stays unambiguous.
+    let restricted = other.run(&["revert", "3"]);
+    assert_eq!(restricted.status.code(), Some(3));
+    assert_eq!(Database::open(&other.0).snapshot().unwrap().sequence(), 4);
 }

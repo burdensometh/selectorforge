@@ -11,6 +11,10 @@ pub(super) struct Recovered {
     pub(super) index: Index,
     pub(super) manifest: Manifest,
     pub(super) archive: Archive,
+    /// Each revert commit's target sequence paired with the sequence of the
+    /// commit that performed the revert. Rebuilt from the sealed WAL on every
+    /// open so a lost client receipt never loses the revert relation.
+    pub(super) reverts: BTreeMap<Sequence, Sequence>,
 }
 
 pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
@@ -19,6 +23,7 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
     let index_coverage = loaded.manifest.through(Side::Postings);
     let mut reconciliation = Reconciliation::new(&loaded.index, row_coverage, index_coverage);
     let mut redo = Primary::default();
+    let mut reverts = BTreeMap::new();
     let archive = journal.replay(|transaction, receipt| {
         let head = receipt.sequence - 1;
         transaction.verify(&redo, head)?;
@@ -26,6 +31,13 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
         reconciliation.postings(&transaction, receipt)?;
         if receipt.sequence > row_coverage {
             loaded.primary.apply(&transaction.rows)?;
+        }
+        if let Some(target) = transaction.reverts {
+            if reverts.insert(target, receipt.sequence).is_some() {
+                return Err(Error::Corrupt(format!(
+                    "commit {target} was reverted more than once"
+                )));
+            }
         }
         redo.apply(&transaction.rows)
     })?;
@@ -54,6 +66,7 @@ pub(super) fn load(layout: &Layout, journal: &Journal) -> Result<Recovered> {
         index: loaded.index,
         manifest: loaded.manifest,
         archive,
+        reverts,
     })
 }
 

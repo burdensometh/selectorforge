@@ -5,19 +5,38 @@ use crate::primary::{Change, MAX_BATCH, MAX_TERMS, Prepared, Primary};
 use crate::{Error, Result, Sequence};
 
 const BODY_FORMAT: u8 = 1;
+const REVERT_FORMAT: u8 = 2;
 const MAX_POSTINGS: usize = MAX_BATCH * MAX_TERMS * 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Transaction {
     pub rows: Prepared,
     pub postings: Vec<Event>,
+    /// Set when this transaction is a compensating revert of an earlier commit.
+    /// The value is the sequence of the commit it undoes.
+    pub reverts: Option<Sequence>,
 }
 
 impl Transaction {
     pub fn new(primary: &Primary, rows: Prepared, head: Sequence) -> Result<Self> {
         rows.verify(primary, head)?;
         let postings = derive(primary, &rows);
-        Ok(Self { rows, postings })
+        Ok(Self { rows, postings, reverts: None })
+    }
+
+    /// Builds a compensating transaction that records which earlier commit it
+    /// undoes. The revert relation lives in the sealed body, so it survives a
+    /// lost client receipt and every later reopen.
+    pub fn revert(primary: &Primary, rows: Prepared, head: Sequence, target: Sequence) -> Result<Self> {
+        let mut transaction = Self::new(primary, rows, head)?;
+        if target == 0 || target >= transaction.sequence() {
+            return Err(Error::Input(format!(
+                "revert target {target} must precede {}",
+                transaction.sequence()
+            )));
+        }
+        transaction.reverts = Some(target);
+        Ok(transaction)
     }
 
     pub fn sequence(&self) -> Sequence {
@@ -25,6 +44,14 @@ impl Transaction {
     }
 
     pub fn verify(&self, primary: &Primary, head: Sequence) -> Result<()> {
+        if let Some(target) = self.reverts {
+            if target == 0 || target >= self.sequence() {
+                return Err(Error::Corrupt(format!(
+                    "transaction {} reverts invalid sequence {target}",
+                    self.sequence()
+                )));
+            }
+        }
         self.rows.verify(primary, head)?;
         let derived = derive(primary, &self.rows);
         if derived != self.postings {
@@ -38,8 +65,11 @@ impl Transaction {
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = Encoder::default();
-        encoder.u8(BODY_FORMAT);
+        encoder.u8(if self.reverts.is_some() { REVERT_FORMAT } else { BODY_FORMAT });
         encoder.u64(self.sequence());
+        if let Some(target) = self.reverts {
+            encoder.u64(target);
+        }
         encoder.sized(self.rows.changes.len())?;
         for change in &self.rows.changes {
             records::key(&mut encoder, &change.key)?;
@@ -59,10 +89,20 @@ impl Transaction {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut decoder = Decoder::new(bytes);
-        if decoder.u8()? != BODY_FORMAT {
+        let format = decoder.u8()?;
+        if format != BODY_FORMAT && format != REVERT_FORMAT {
             return Err(Error::Corrupt("unsupported transaction encoding".into()));
         }
         let seq = decoder.u64()?;
+        let reverts = if format == REVERT_FORMAT {
+            let target = decoder.u64()?;
+            if target == 0 || target >= seq {
+                return Err(Error::Corrupt("invalid revert target sequence".into()));
+            }
+            Some(target)
+        } else {
+            None
+        };
         let count = decoder.sized(MAX_BATCH)?;
         if seq == 0 || count == 0 {
             return Err(Error::Corrupt("invalid empty or zero-sequence transaction".into()));
@@ -93,7 +133,7 @@ impl Transaction {
             postings.push(event);
         }
         decoder.finish()?;
-        Ok(Self { rows: Prepared { seq, changes }, postings })
+        Ok(Self { rows: Prepared { seq, changes }, postings, reverts })
     }
 }
 

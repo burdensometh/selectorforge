@@ -34,6 +34,7 @@ pub enum Command {
     Collect,
     Ledger { after: Sequence, limit: usize },
     Receipt(Sequence),
+    Revert(Sequence),
     Read { at: Option<Sequence>, operation: ReadCommand },
 }
 
@@ -50,6 +51,7 @@ pub enum ReadCommand {
     Verify,
     Reconcile { namespace: String, terms: Vec<Term> },
     Samples { query: Query, first: Sequence, last: Sequence, limit: usize },
+    Reverts,
 }
 
 impl Invocation {
@@ -104,7 +106,7 @@ impl Invocation {
             Stop::Exit(point) | Stop::Pause(point) => point,
         };
         match (&self.command, point) {
-            (Command::Write(_) | Command::Apply(_), Wal(_))
+            (Command::Write(_) | Command::Apply(_) | Command::Revert(_), Wal(_))
             | (Command::Maintain(_), Segment(_)) => Ok(()),
             _ => Err(Error::Input(format!("stop point {point} does not belong to this operation"))),
         }
@@ -140,6 +142,14 @@ impl Command {
                 }
                 only(rest, Self::Receipt(seq))?
             }
+            "revert" => {
+                let (seq, rest) = value(args, "revert sequence")?;
+                let seq = number(seq, "revert sequence")?;
+                if seq == 0 {
+                    return Err(Error::Input("revert sequence must be positive".into()));
+                }
+                only(rest, Self::Revert(seq))?
+            }
             "ledger" => {
                 let options = ReadOptions::parse(args, &["--after-seq", "--limit"])?;
                 Self::Ledger { after: options.after_seq, limit: options.limit }
@@ -148,6 +158,10 @@ impl Command {
                 let options = ReadOptions::parse(args, &["--at"])?;
                 let operation = if command == "status" { ReadCommand::Status } else { ReadCommand::Verify };
                 Self::Read { at: options.at, operation }
+            }
+            "reverts" => {
+                let options = ReadOptions::parse(args, &["--at"])?;
+                Self::Read { at: options.at, operation: ReadCommand::Reverts }
             }
             "get" | "history" => Self::key(command, args)?,
             "trace" => Self::trace(args)?,

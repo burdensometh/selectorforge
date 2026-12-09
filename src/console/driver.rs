@@ -70,6 +70,10 @@ pub fn execute(
                 ("transaction", render::transaction(&transaction, receipt)),
             ]))
         }
+        Command::Revert(target) => {
+            let outcome = database.revert_observed(target, observer)?;
+            Ok(render::revert(outcome))
+        }
         Command::Read { at, operation } => {
             let view = match base {
                 Some(view) => view.clone(),
@@ -104,6 +108,7 @@ fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
         ReadCommand::Count(query) => Ok(render::count(query.count(view)?)),
         ReadCommand::Explain(query) => Ok(render::explain(seq, query.plan(view)?)),
         ReadCommand::Verify => Ok(render::audit(view.audit(16))),
+        ReadCommand::Reverts => Ok(render::reverts(seq, view.reverts())),
         ReadCommand::Reconcile { namespace, terms } => {
             Ok(render::reconcile(view.reconcile_membership(&namespace, terms, 12)?))
         }

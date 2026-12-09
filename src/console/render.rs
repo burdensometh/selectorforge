@@ -36,10 +36,12 @@ pub fn help() -> Json {
         "trace NS FIELD VALUE [--at SEQ] [--after ID --after-seq SEQ] [--limit N]",
         "status [--at SEQ]",
         "verify [--at SEQ]",
+        "reverts [--at SEQ]",
         "reconcile NS FIELD=VALUE [FIELD=VALUE ...] [--at SEQ]",
         "sample NS SELECTOR START END [--limit N] [--prefix ID] [--after ID] [--before ID]",
         "ledger [--after-seq SEQ] [--limit N]",
         "receipt SEQ",
+        "revert SEQ",
         "flush",
         "compact",
         "files",
@@ -60,6 +62,18 @@ pub fn commit(receipt: CommitReceipt) -> Json {
         ("sequence", receipt.sequence.into()),
         ("wal_start", receipt.body_start.into()),
         ("wal_end", receipt.end.into()),
+    ])
+}
+
+pub fn revert(outcome: selectorforge::recovery::RevertOutcome) -> Json {
+    response("revert", [
+        ("reverted", Json::Bool(true)),
+        ("target", outcome.target.into()),
+        ("sequence", outcome.sequence.into()),
+        ("already", outcome.already.into()),
+        ("changes", outcome.changes.into()),
+        ("wal_start", outcome.receipt.body_start.into()),
+        ("wal_end", outcome.receipt.end.into()),
     ])
 }
 
@@ -223,6 +237,17 @@ pub fn audit(report: Audit) -> Json {
     ])
 }
 
+pub fn reverts(seq: Sequence, entries: impl IntoIterator<Item = (Sequence, Sequence)>) -> Json {
+    let pairs = entries.into_iter().map(|(target, revert)| Json::object([
+        ("target", target.into()),
+        ("sequence", revert.into()),
+    ]));
+    response("reverts", [
+        ("sequence", seq.into()),
+        ("reverts", Json::array(pairs)),
+    ])
+}
+
 pub fn inventory(data: selectorforge::recovery::Inventory) -> Json {
     response("inventory", [
         ("generation", data.generation.into()),
@@ -313,6 +338,7 @@ pub fn transaction(transaction: &Transaction, receipt: CommitReceipt) -> Json {
         ("sequence", receipt.sequence.into()),
         ("wal_start", receipt.body_start.into()),
         ("wal_end", receipt.end.into()),
+        ("reverts", transaction.reverts.into()),
         ("adds", adds.into()),
         ("removes", removals.into()),
         ("changes", Json::array(transaction.rows.changes.iter().map(change_json))),
