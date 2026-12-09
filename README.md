@@ -34,7 +34,7 @@ selectorforge --db example-db reconcile lab color=red color=blue
 selectorforge --db example-db inventory
 ```
 
-The historical query returns `a` and `c`. The latest query returns `d`. The latter has three candidates, of which two fail primary-row verification. `trace` shows the actual posting actions and the generations that supplied them. `inventory` shows each physical stream’s coverage along with stored and replayed record counts.
+The historical query returns `a` and `c`. The latest query returns `d`, its only candidate — postings resolve removals and re-additions across segments, so rows that dropped the value before the read sequence never reach primary-row verification. `trace` shows the actual posting actions and the generations that supplied them. `inventory` shows each physical stream’s coverage along with stored and replayed record counts.
 
 ## Writes and snapshots
 
@@ -42,7 +42,7 @@ A key consists of a namespace and an ID. `put` replaces the entire row. Its trai
 
 `apply` accepts a tab-separated input file made of `put` and `delete` commands. Blank lines and lines beginning with `#` are skipped. Tabs separate argument fields. The wire form recognizes `\\`, `\t`, `\n`, and `\r`. Use `apply -` for an entire batch on standard input. The first committed sequence is 1. Sequence 0 is the empty view.
 
-A selector accepts `all`, equality such as `(eq color red)`, and nested `(and ...)` or `(or ...)` expressions. Quote strings containing spaces with double quotes. Selection is scoped to one namespace. Matches are returned in ascending ID order. Supply `--at` with the returned sequence and `--after` with the returned continuation to keep subsequent pages within the same logical view. The bounds `--after` and `--before` are exclusive. `members` independently resolves the action history for one posting term. `find` verifies historical positive candidates against the primary row visible at the requested sequence.
+A selector accepts `all`, equality such as `(eq color red)`, and nested `(and ...)` or `(or ...)` expressions. Quote strings containing spaces with double quotes. Selection is scoped to one namespace. Matches are returned in ascending ID order. Supply `--at` with the returned sequence and `--after` with the returned continuation to keep subsequent pages within the same logical view. The bounds `--after` and `--before` are exclusive. `members` independently resolves the action history for one posting term. `find` resolves each term to the keys still carrying it at the requested sequence and verifies only those candidates against the visible primary row.
 
 `serve` accepts one tab-separated command per line and emits one JSON response per request. `pin NAME [SEQ]` captures a read view and selects it. `use NAME` selects another pin, `live` resumes current reads, `pins` lists pins, and `unpin NAME` releases a pin. Reads default to the pin’s selected sequence and may explicitly request any sequence at or below its captured head. `walk-open NAME NS SELECTOR` accepts the same options as `find`, and `walk-step NAME` issues successive pages in the captured view. Use `walks` and `walk-close NAME` to manage walks. `quit` closes the session.
 

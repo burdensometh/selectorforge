@@ -85,8 +85,9 @@ fn independent_writes_segments_and_old_views() {
     let second = Database::open(&dir.0).snapshot().unwrap();
     let result = red().page(&second, 10).unwrap();
     assert_eq!(keys(&result), ["d"]);
-    assert_eq!(result.stats.candidates, 3);
-    assert_eq!(result.stats.false_positives, 2);
+    assert_eq!(result.stats.candidates, 1);
+    assert_eq!(result.stats.checked_rows, 1);
+    assert_eq!(result.stats.false_positives, 0);
     assert_eq!(result.stats.physical.segment_runs, 2);
     assert_eq!(result.stats.physical.events, 5);
 
@@ -118,6 +119,84 @@ fn independent_writes_segments_and_old_views() {
     assert_eq!((inventory.rows.live.files, inventory.index.live.files), (1, 1));
     assert_eq!((inventory.rows.replayed_records, inventory.index.replayed_records), (0, 0));
     assert_eq!(inventory.rows.stored_records, 7);
+}
+
+#[test]
+fn batch_removals_shrink_review_scope_and_survive_compaction() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    let mut first = String::new();
+    for n in 1..=8 {
+        first.push_str(&format!("put\tlab\tr{n}\tmissing\tbody-{n}\ttag=hot\tgrp=a\n"));
+    }
+    first.push_str("put\tlab\tz9\tmissing\tbody-z\tgrp=a\n");
+    let rounds = [
+        first,
+        "put\tlab\tr1\t@1\tbody-1b\tgrp=a\nput\tlab\tr2\t@1\tbody-2b\tgrp=a\nput\tlab\tr3\t@1\tbody-3b\tgrp=a\nput\tlab\tr4\t@1\tbody-4b\tgrp=a\ndelete\tlab\tr5\t@1\n".to_owned(),
+        "delete\tlab\tr6\t@1\nput\tlab\tr7\t@1\tbody-7c\tgrp=a\nput\tlab\tr2\t@2\tbody-2c\ttag=hot\tgrp=a\n".to_owned(),
+    ];
+    for (round, lines) in rounds.iter().enumerate() {
+        let path = dir.0.join(format!("round{round}.tsv"));
+        fs::write(&path, lines).unwrap();
+        dir.ok(&["apply", path.to_str().unwrap()]);
+        dir.ok(&["flush"]);
+    }
+
+    let hot = || Query::new(KeyWindow::new("lab").unwrap(), parse("(eq tag hot)").unwrap()).unwrap();
+    let db = Database::open(&dir.0);
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.sequence(), 3);
+
+    // Only the rows still carrying the attribute are reviewed: r8 was never
+    // touched and r2 was re-added in a later segment than its removal.
+    let latest = hot().page(&view, 50).unwrap();
+    assert_eq!(keys(&latest), ["r2", "r8"]);
+    assert_eq!(latest.stats.candidates, 2);
+    assert_eq!(latest.stats.checked_rows, 2);
+    assert_eq!(latest.stats.false_positives, 0);
+    assert_eq!(latest.stats.physical.segment_runs, 3);
+    assert_eq!(latest.stats.physical.events, 16);
+
+    // Earlier snapshots keep the complete result of their generation.
+    let at2 = view.at(2).unwrap();
+    let middle = hot().page(&at2, 50).unwrap();
+    assert_eq!(keys(&middle), ["r6", "r7", "r8"]);
+    assert_eq!(middle.stats.candidates, 3);
+    assert_eq!(middle.stats.checked_rows, 3);
+    assert_eq!(middle.stats.false_positives, 0);
+    let at1 = view.at(1).unwrap();
+    let initial = hot().page(&at1, 50).unwrap();
+    assert_eq!(initial.stats.matches, 8);
+    assert_eq!(initial.stats.candidates, 8);
+    assert_eq!(initial.stats.checked_rows, 8);
+
+    let count = hot().count(&view).unwrap();
+    assert_eq!(count.stats.matches, 2);
+    assert_eq!(count.stats.checked_rows, 2);
+
+    // The query candidate set agrees with the membership reconciliation scope.
+    let term = Term::new("lab", "tag", "hot").unwrap();
+    assert_eq!(view.index().membership(&term, 3).unwrap().len(), 2);
+    assert!(view.reconcile_membership("lab", [term], 4).unwrap().consistent());
+    assert!(view.audit(3).consistent());
+
+    // Compaction rewrites the same events into one run; results and review
+    // scope are identical before and after the merge.
+    db.maintain(Maintenance::Compact).unwrap();
+    db.collect().unwrap();
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    let merged = hot().page(&reopened, 50).unwrap();
+    assert_eq!(keys(&merged), ["r2", "r8"]);
+    assert_eq!(merged.stats.candidates, 2);
+    assert_eq!(merged.stats.checked_rows, 2);
+    assert_eq!(merged.stats.false_positives, 0);
+    assert_eq!(merged.stats.physical.segment_runs, 1);
+    assert_eq!(merged.stats.physical.events, 16);
+    let reopened_at2 = reopened.at(2).unwrap();
+    assert_eq!(keys(&hot().page(&reopened_at2, 50).unwrap()), ["r6", "r7", "r8"]);
+    let reopened_at1 = reopened.at(1).unwrap();
+    assert_eq!(hot().page(&reopened_at1, 50).unwrap().stats.matches, 8);
+    assert!(reopened.audit(3).consistent());
 }
 
 #[test]

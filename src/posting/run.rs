@@ -1,6 +1,7 @@
 use super::{Action, Event, Term};
+use crate::primary::Key;
 use crate::{Error, Result, Sequence};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunSource {
@@ -52,18 +53,30 @@ impl Run {
         &self.events[start..end]
     }
 
+    /// Folds this run's events for `term` at or below `seq` into `latest`,
+    /// keeping the newest action per key. Keys whose latest visible action is
+    /// a removal stay out of the resolved set, so later generations and
+    /// replay runs can withdraw keys added by earlier segments.
     pub(crate) fn candidates(
         &self,
         term: &Term,
         seq: Sequence,
-        keys: &mut BTreeSet<crate::primary::Key>,
+        latest: &mut BTreeMap<Key, (Sequence, Action)>,
     ) -> (usize, usize) {
         let matches = self.events_for(term);
         let mut additions = 0;
         for event in matches {
-            if event.seq <= seq && event.action == Action::Add {
-                keys.insert(event.key.clone());
+            if event.seq > seq {
+                continue;
+            }
+            if event.action == Action::Add {
                 additions += 1;
+            }
+            match latest.get(&event.key) {
+                Some((known, _)) if *known >= event.seq => {}
+                _ => {
+                    latest.insert(event.key.clone(), (event.seq, event.action));
+                }
             }
         }
         (matches.len(), additions)

@@ -24,7 +24,8 @@ run flush
 run apply "$project/fixtures/revision2.tsv"
 run flush
 new=$(run find lab '(eq color red)')
-assert_contains "$new" '"false_positives":2'
+assert_contains "$new" '"candidates":1'
+assert_contains "$new" '"false_positives":0'
 assert_contains "$new" '"segment_runs":2'
 assert_contains "$new" '"id":"d"'
 old=$(run find lab '(eq color red)' --at 1)

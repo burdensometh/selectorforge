@@ -65,10 +65,16 @@ impl Index {
         self.events().filter(move |event| event.seq > after && event.seq <= through)
     }
 
+    /// Resolves the keys that still carry `term` at `seq`: every run folds its
+    /// events at or below `seq` into one latest-action-per-key table, and only
+    /// keys whose newest visible action is an addition remain candidates. This
+    /// must agree with [`Index::membership`], which independently re-resolves
+    /// the same history and rejects duplicate coordinates.
     pub fn candidates(&self, term: &Term, seq: Sequence) -> CandidateSet {
         let mut candidates = CandidateSet::default();
+        let mut latest = BTreeMap::<Key, (Sequence, Action)>::new();
         for run in &self.runs {
-            let (events, additions) = run.candidates(term, seq, &mut candidates.keys);
+            let (events, additions) = run.candidates(term, seq, &mut latest);
             candidates.work.runs += 1;
             if matches!(run.source(), RunSource::Segment(_)) {
                 candidates.work.segment_runs += 1;
@@ -76,6 +82,10 @@ impl Index {
             candidates.work.events += events;
             candidates.work.additions += additions;
         }
+        candidates.keys = latest
+            .into_iter()
+            .filter_map(|(key, (_, action))| (action == Action::Add).then_some(key))
+            .collect();
         candidates
     }
 
