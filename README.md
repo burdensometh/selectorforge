@@ -46,6 +46,19 @@ A selector accepts `all`, equality such as `(eq color red)`, and nested `(and ..
 
 `serve` accepts one tab-separated command per line and emits one JSON response per request. `pin NAME [SEQ]` captures a read view and selects it. `use NAME` selects another pin, `live` resumes current reads, `pins` lists pins, and `unpin NAME` releases a pin. Reads default to the pin’s selected sequence and may explicitly request any sequence at or below its captured head. `walk-open NAME NS SELECTOR` accepts the same options as `find`, and `walk-step NAME` issues successive pages in the captured view. Use `walks` and `walk-close NAME` to manage walks. `quit` closes the session.
 
+## Faceted navigation
+
+`facets` reports, for each candidate attribute value, how many records would remain visible if that value were selected alongside the current filter. Multiple selected values of the same attribute combine as a union; distinct attributes intersect. When a facet is counted, that facet’s own attribute is dropped from the filter while every other attribute constraint stays in force.
+
+```sh
+selectorforge --db example-db facets lab color=red site=east \
+  -- color=red color=blue color=green site=east site=west
+```
+
+The terms before `--` are the active filter; the terms after `--` name the facet values whose relaxed counts are returned. Without `--`, the filter terms also define the reported values, which covers re-counting the current selection. An optional parenthesized selector after the namespace supplies an arbitrary base filter that is AND-ed with the navigation terms. Read options `--at`, `--prefix`, `--after`, and `--before` may appear on either side of `--`.
+
+Counts are distinct primary keys and never depend on a page size: the command takes no limit and always counts the whole matching view. Every selector in one report shares a single posting-index pass and one primary-row verification cache, so a candidate key is read from the primary store at most once, even when several facets name it. Posting candidates are always re-verified against the primary row visible at the requested sequence, which keeps historical snapshots and the current head correct after cross-segment updates or deletes. The response’s `stats` block exposes `candidates`, `checked_rows`, `false_positives`, and the physical posting work.
+
 ## Files and recovery
 
 - `events.wal` holds checksummed bodies and matching seals. A successful response follows a synchronized seal. A client that disconnects by this point can see a committed transaction when it reopens. `ledger` lists sealed transaction coordinates and `receipt SEQ` shows a particular confirmed entry.

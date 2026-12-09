@@ -2,8 +2,9 @@ use super::ingest;
 use selectorforge::posting::Term;
 use selectorforge::primary::{Key, KeyWindow, MAX_PAGE, Operation};
 use selectorforge::recovery::{Maintenance, StopPoint};
-use selectorforge::select::{Expression, Query, parse};
+use selectorforge::select::{Expression, FacetQuery, FacetRequest, Query, parse};
 use selectorforge::{Error, Result, Sequence};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -50,6 +51,7 @@ pub enum ReadCommand {
     Verify,
     Reconcile { namespace: String, terms: Vec<Term> },
     Samples { query: Query, first: Sequence, last: Sequence, limit: usize },
+    Facets(FacetQuery),
 }
 
 impl Invocation {
@@ -152,6 +154,7 @@ impl Command {
             "get" | "history" => Self::key(command, args)?,
             "trace" => Self::trace(args)?,
             "reconcile" => Self::reconcile(args)?,
+            "facets" => Self::facets(args)?,
             "sample" => Self::sample(args)?,
             "members" => {
                 let [namespace, field, attr, rest @ ..] = args else {
@@ -196,6 +199,99 @@ impl Command {
         }
         let at = ReadOptions::parse(options, &["--at"])?.at;
         Ok(Self::Read { at, operation: ReadCommand::Reconcile { namespace: namespace.to_owned(), terms: parsed } })
+    }
+
+    fn facets(args: &[String]) -> Result<Self> {
+        let (namespace, rest) = value(args, "facets namespace")?;
+        let mut cursor = rest;
+        let mut selector = Expression::All;
+        // An optional parenthesized selector supplies an arbitrary base filter
+        // in addition to the FIELD=VALUE navigation terms.
+        if let Some(first) = cursor.first() {
+            if first.starts_with('(') {
+                let (expression, tail) = value(cursor, "selector expression")?;
+                selector = parse(expression)?;
+                cursor = tail;
+            }
+        }
+
+        // A lone "--" separates the active navigation filter (before) from the
+        // facet values whose relaxed counts are requested (after). Without the
+        // separator the same terms define both the filter and the reported
+        // values. Read options may appear on either side and are gathered once.
+        let mut filter_terms: Vec<String> = Vec::new();
+        let mut facet_terms: Vec<String> = Vec::new();
+        let mut option_args: Vec<String> = Vec::new();
+        let mut past_separator = false;
+        let allowed = ["--at", "--prefix", "--after", "--before"];
+        while let Some(token) = cursor.first() {
+            if token == "--" {
+                if past_separator {
+                    return Err(Error::Input("facets accepts a single '--' separator".into()));
+                }
+                past_separator = true;
+                cursor = &cursor[1..];
+                continue;
+            }
+            if token.starts_with("--") {
+                if !allowed.contains(&token.as_str()) {
+                    return Err(Error::Input(format!("unexpected option {token:?}")));
+                }
+                let (value, tail) = value(&cursor[1..], token)?;
+                option_args.push(token.clone());
+                option_args.push(value.to_owned());
+                cursor = tail;
+                continue;
+            }
+            if past_separator {
+                facet_terms.push(token.clone());
+            } else {
+                filter_terms.push(token.clone());
+            }
+            cursor = &cursor[1..];
+        }
+        let options = ReadOptions::parse(&option_args, &allowed)?;
+        if !past_separator {
+            // No explicit separator: the filter terms are also the reported
+            // facet values, covering the current-selection navigation case.
+            facet_terms = filter_terms.clone();
+        }
+        if facet_terms.is_empty() {
+            return Err(Error::Input(
+                "facets requires at least one FIELD=VALUE facet value".into(),
+            ));
+        }
+
+        let filter = group_union(parse_terms(&filter_terms)?);
+        let base = match (&selector, &filter) {
+            (Expression::All, other) => other.clone(),
+            (one, Expression::All) => one.clone(),
+            (one, other) => Expression::And(vec![one.clone(), other.clone()]),
+        };
+        base.validate()?;
+
+        // Facet candidate values always include the currently selected values
+        // for that attribute, so re-selecting an active value reports the
+        // present result count too.
+        let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for term in filter_terms.iter().chain(facet_terms.iter()) {
+            let (field, attr) = term
+                .split_once('=')
+                .ok_or_else(|| Error::Input(format!("invalid facet term {term:?}")))?;
+            grouped
+                .entry(field.to_owned())
+                .or_default()
+                .insert(attr.to_owned());
+        }
+        let requests = grouped
+            .into_iter()
+            .map(|(field, values)| FacetRequest::new(field, values.into_iter().collect()))
+            .collect::<Result<Vec<_>>>()?;
+        let window = options.window(namespace)?;
+        Ok(Self::Read {
+            at: options.at,
+            operation: ReadCommand::Facets(FacetQuery::new(window, base, requests)?),
+        })
     }
 
     fn sample(args: &[String]) -> Result<Self> {
@@ -338,4 +434,47 @@ fn only<T>(args: &[String], command: T) -> Result<T> {
     } else {
         Err(Error::Input(format!("unexpected argument {:?}", args[0])))
     }
+}
+
+/// Builds a navigation filter from equality terms: repeated values of the
+/// same attribute form a union (OR), while distinct attributes intersect
+/// (AND), matching the facet counting semantics.
+fn group_union(terms: Vec<Expression>) -> Expression {
+    let mut by_field: BTreeMap<String, Vec<Expression>> = BTreeMap::new();
+    for term in terms {
+        if let Expression::Eq { field, value } = term {
+            by_field
+                .entry(field.clone())
+                .or_default()
+                .push(Expression::Eq { field, value });
+        }
+    }
+    let groups: Vec<Expression> = by_field
+        .into_values()
+        .map(|values| match values.len() {
+            1 => values.into_iter().next().expect("one equality term"),
+            _ => Expression::Or(values),
+        })
+        .collect();
+    match groups.len() {
+        0 => Expression::All,
+        1 => groups.into_iter().next().expect("one group"),
+        _ => Expression::And(groups),
+    }
+}
+
+/// Parses FIELD=VALUE navigation arguments into equality expressions.
+fn parse_terms(terms: &[String]) -> Result<Vec<Expression>> {
+    terms
+        .iter()
+        .map(|term| {
+            let (field, value) = term
+                .split_once('=')
+                .ok_or_else(|| Error::Input(format!("invalid facet term {term:?}")))?;
+            Ok(Expression::Eq {
+                field: field.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
 }

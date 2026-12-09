@@ -32,6 +32,7 @@ pub fn help() -> Json {
         "find NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID] [--limit N]",
         "count NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID]",
         "explain NS SELECTOR [--at SEQ] [--prefix ID] [--after ID] [--before ID]",
+        "facets NS [SELECTOR] [FIELD=VALUE ...] [-- FIELD=VALUE ...] [--at SEQ] [--prefix ID] [--after ID] [--before ID]",
         "members NS FIELD VALUE [--at SEQ]",
         "trace NS FIELD VALUE [--at SEQ] [--after ID --after-seq SEQ] [--limit N]",
         "status [--at SEQ]",
@@ -129,6 +130,34 @@ pub fn count(count: Count) -> Json {
         ("sequence", count.snapshot.into()),
         ("total", count.stats.matches.into()),
         ("stats", stats(count.stats)),
+    ])
+}
+
+pub fn facets(report: selectorforge::select::FacetReport) -> Json {
+    let facets = report.facets.iter().map(|facet| {
+        let values = facet.values.iter().map(|value| Json::object([
+            ("field", value.field.clone().into()),
+            ("value", value.value.clone().into()),
+            ("count", value.count.into()),
+        ]));
+        Json::object([
+            ("field", facet.field.clone().into()),
+            ("values", Json::array(values)),
+        ])
+    });
+    let stats = Json::object([
+        ("scan", report.stats.scanned.into()),
+        ("physical", work(report.stats.physical)),
+        ("candidates", report.stats.candidates.into()),
+        ("checked_rows", report.stats.checked_rows.into()),
+        ("false_positives", report.stats.false_positives.into()),
+        ("matches", report.stats.matches.into()),
+    ]);
+    response("facets", [
+        ("sequence", report.snapshot.into()),
+        ("base_matches", report.base_matches.into()),
+        ("facets", Json::array(facets)),
+        ("stats", stats),
     ])
 }
 

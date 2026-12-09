@@ -110,6 +110,7 @@ fn read(command: ReadCommand, view: &ReadView) -> Result<Json> {
         ReadCommand::Samples { query, first, last, limit } => {
             Ok(render::samples(query.samples(view, first..=last, limit)?))
         }
+        ReadCommand::Facets(query) => Ok(render::facets(query.run(view)?)),
         ReadCommand::Trace { term, after, limit } => {
             let after = after.as_ref().map(|(key, sequence)| selectorforge::posting::TraceAfter {
                 key,
