@@ -121,6 +121,7 @@ impl Command {
             "init" => only(args, Self::Init)?,
             "serve" => only(args, Self::Serve)?,
             "put" => Self::Write(ingest::put(args)?),
+            "patch" => Self::Write(ingest::patch(args)?),
             "delete" => Self::Write(ingest::delete(args)?),
             "apply" => {
                 let (path, rest) = value(args, "apply")?;

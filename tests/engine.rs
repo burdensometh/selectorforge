@@ -183,6 +183,76 @@ fn physical_pair_publication_uses_one_manifest() {
 }
 
 #[test]
+fn patches_preserve_untouched_attributes_and_reject_stale_baselines() {
+    let dir = Arena::new();
+    dir.ok(&["init"]);
+    dir.ok(&["put", "lab", "a", "missing", "baseline", "color=red", "owner=ann"]);
+    dir.ok(&["put", "lab", "b", "missing", "second", "color=red", "owner=ann"]);
+
+    // First editor adjusts colour from the shared baseline.
+    let first = dir.ok(&["patch", "lab", "a", "@1", "color=blue"]);
+    assert!(first.contains("\"sequence\":3"));
+    assert!(first.contains("\"baseline\":1"));
+    assert!(first.contains("\"patch\":[{\"field\":\"color\",\"values\":[\"blue\"]}]"));
+
+    // Second editor adjusts owner from the same baseline; the colour change
+    // must survive even though the owner patch was built on @2.
+    dir.ok(&["patch", "lab", "a", "@1", "owner=bob"]);
+    let row = dir.ok(&["get", "lab", "a"]);
+    assert!(row.contains("\"field\":\"color\",\"values\":[\"blue\"]"));
+    assert!(row.contains("\"field\":\"owner\",\"values\":[\"bob\"]"));
+    assert!(row.contains("\"body\":\"baseline\""));
+
+    // Touching the already-changed colour again is a conflict.
+    let stale = dir.run(&["patch", "lab", "a", "@1", "color=green"]);
+    assert_eq!(stale.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("color"));
+
+    // Changing a touched attribute and reverting it still blocks the batch.
+    dir.ok(&["patch", "lab", "a", "any", "color=green"]);
+    dir.ok(&["patch", "lab", "a", "any", "color=blue"]);
+    let head = Database::open(&dir.0).snapshot().unwrap().sequence();
+    let before = dir.ok(&["get", "lab", "a"]);
+    let reverted = dir.run(&["patch", "lab", "a", "@1", "color=red"]);
+    assert_eq!(reverted.status.code(), Some(3));
+    assert_eq!(Database::open(&dir.0).snapshot().unwrap().sequence(), head);
+    assert_eq!(dir.ok(&["get", "lab", "a"]), before);
+
+    // A batch is all-or-nothing: one conflicting patch rejects every row.
+    // Give b its own baseline first, then make that attribute stale.
+    dir.ok(&["patch", "lab", "b", "@2", "color=green"]);
+    let head = Database::open(&dir.0).snapshot().unwrap().sequence();
+    let input = "patch\tlab\ta\tany\towner=cy\npatch\tlab\tb\t@2\tcolor=red\n";
+
+    let mut child = dir.command();
+    child.args(["apply", "-"]).stdin(std::process::Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    {
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(input.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(Database::open(&dir.0).snapshot().unwrap().sequence(), head);
+
+    // Receipts retain each row's authoritative baseline and patched fields
+    // across a reopen and compaction.
+    dir.ok(&["flush"]);
+    dir.ok(&["compact"]);
+    let receipt = Database::open(&dir.0).receipt(4).unwrap().unwrap();
+    let patched = receipt.0.rows.changes.iter().find(|change| change.key.id() == "a").unwrap();
+    assert_eq!(patched.baseline, Some(1));
+    assert!(patched.after.as_ref().unwrap().fields.get("color").unwrap().contains("blue"));
+    assert!(patched.patch.as_ref().unwrap().get("owner").unwrap().contains("bob"));
+    let reopened = Database::open(&dir.0).snapshot().unwrap();
+    assert!(reopened.audit(8).consistent());
+    assert_eq!(
+        keys(&red().page(&reopened, 10).unwrap()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn conditional_process_writers_and_readers_agree_on_commit() {
     let dir = Arena::new();
     dir.ok(&["init"]);

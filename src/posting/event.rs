@@ -122,7 +122,9 @@ pub(crate) fn from_history(primary: &Primary, through: Sequence) -> Vec<Event> {
             key: key.clone(),
             check: crate::primary::Check::Any,
             before: previous.map(|earlier| earlier.seq),
+            baseline: previous.map(|earlier| earlier.seq),
             after: version.row.clone(),
+            patch: None,
         };
         delta(
             &change,

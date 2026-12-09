@@ -35,7 +35,7 @@ pub fn execute(
             let mut batch = Batch::default();
             batch.add(operation)?;
             let receipt = database.commit_observed(&batch, observer)?;
-            Ok(render::commit(receipt))
+            commit_reply(database, receipt)
         }
         Command::Apply(path) => {
             if path == Path::new("-") && matches!(stop, Some(Stop::Pause(_))) {
@@ -43,7 +43,7 @@ pub fn execute(
             }
             let batch = ingest::load(&path)?;
             let receipt = database.commit_observed(&batch, observer)?;
-            Ok(render::commit(receipt))
+            commit_reply(database, receipt)
         }
         Command::Maintain(action) => {
             let result = database.maintain_observed(action, observer)?;
@@ -81,6 +81,20 @@ pub fn execute(
             };
             read(operation, &view)
         }
+    }
+}
+
+/// Renders the commit receipt from the transaction that was just appended,
+/// so the response reports each row's effective baseline and patched
+/// attributes without re-reading the archive.
+fn commit_reply(
+    database: &Database,
+    receipt: selectorforge::journal::CommitReceipt,
+) -> Result<Json> {
+    let stored = database.receipt(receipt.sequence)?;
+    match stored {
+        Some((transaction, stored)) => Ok(render::commit(stored, &transaction)),
+        None => Err(Error::Corrupt(format!("transaction {} is missing after commit", receipt.sequence))),
     }
 }
 

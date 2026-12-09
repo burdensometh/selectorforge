@@ -68,6 +68,29 @@ pub(crate) fn read_version(payload: &[u8]) -> Result<(Key, Version)> {
     Ok((key, Version { seq, row }))
 }
 
+pub(crate) fn fields(encoder: &mut Encoder, value: &Fields) -> Result<()> {
+    encoder.sized(value.term_count())?;
+    for (field, value) in value.terms() {
+        encoder.string(field)?;
+        encoder.string(value)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_fields(decoder: &mut Decoder<'_>, max: usize) -> Result<Fields> {
+    let count = decoder.sized(max)?;
+    let mut terms = Vec::with_capacity(count.min(max));
+    for _ in 0..count {
+        let term = (decoder.string(MAX_FIELD)?, decoder.string(MAX_VALUE)?);
+        if terms.last().is_some_and(|previous| previous >= &term) {
+            return Err(Error::Corrupt("non-canonical patch attributes".into()));
+        }
+        terms.push(term);
+    }
+    let fields = Fields::from_pairs(terms).map_err(|error| error.stored("patch attributes"))?;
+    Ok(fields)
+}
+
 pub(crate) fn check(encoder: &mut Encoder, value: Check) {
     match value {
         Check::Any => encoder.u8(0),

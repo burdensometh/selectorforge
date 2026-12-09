@@ -115,6 +115,23 @@ impl Fields {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Replaces each named attribute's entire value set with the supplied
+    /// values, leaving every other attribute untouched.
+    pub(crate) fn replaced(&self, updates: &Fields) -> Fields {
+        let mut fields = self.clone();
+        for (name, values) in updates.iter() {
+            fields.0.insert(name.to_owned(), values.clone());
+        }
+        fields
+    }
+
+    pub(crate) fn within_limits(&self) -> Result<()> {
+        if self.field_count() > MAX_FIELDS || self.term_count() > MAX_TERMS {
+            return Err(Error::Limit("too many fields or distinct attribute values".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

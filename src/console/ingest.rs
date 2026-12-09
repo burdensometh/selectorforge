@@ -29,6 +29,31 @@ pub fn put(args: &[String]) -> Result<Operation> {
     Ok(Operation::Put { row, check })
 }
 
+pub fn patch(args: &[String]) -> Result<Operation> {
+    let [namespace, id, rest @ ..] = args else {
+        return Err(Error::Input("patch needs namespace, id, and at least one FIELD=VALUE".into()));
+    };
+    let (check, terms) = match rest.split_first() {
+        Some((first, tail)) if !first.contains('=') => (parse_check(first)?, tail),
+        _ => (Check::Any, rest),
+    };
+    if terms.is_empty() {
+        return Err(Error::Input("patch needs at least one FIELD=VALUE".into()));
+    }
+    if terms.len() > MAX_RAW_TERMS {
+        return Err(Error::Limit("too many input attribute pairs".into()));
+    }
+    let key = Key::new(namespace, id)?;
+    let mut pairs = Vec::with_capacity(terms.len());
+    for term in terms {
+        let (field, value) = term.split_once('=').ok_or_else(|| {
+            Error::Input(format!("attribute {term:?} must be FIELD=VALUE"))
+        })?;
+        pairs.push((field.to_owned(), value.to_owned()));
+    }
+    Ok(Operation::Patch { key, fields: Fields::from_pairs(pairs)?, check })
+}
+
 pub fn delete(args: &[String]) -> Result<Operation> {
     let [namespace, id, guard] = args else {
         return Err(Error::Input("delete needs namespace, id, and precondition".into()));
@@ -68,6 +93,7 @@ fn extend(batch: &mut Batch, line: &str) -> Result<()> {
     };
     let operation = match name.as_str() {
         "put" => put(args)?,
+        "patch" => patch(args)?,
         "delete" => delete(args)?,
         _ => return Err(Error::Input(format!("unsupported batch operation {name}"))),
     };

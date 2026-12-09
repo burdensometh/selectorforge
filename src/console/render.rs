@@ -24,6 +24,7 @@ pub fn help() -> Json {
     const COMMANDS: &[&str] = &[
         "init",
         "put NS ID any|missing|@SEQ BODY [FIELD=VALUE ...]",
+        "patch NS ID [any|@SEQ] FIELD=VALUE [FIELD=VALUE ...]",
         "delete NS ID any|missing|@SEQ",
         "apply FILE|-",
         "get NS ID [--at SEQ]",
@@ -55,11 +56,12 @@ pub fn help() -> Json {
     ])
 }
 
-pub fn commit(receipt: CommitReceipt) -> Json {
+pub fn commit(receipt: CommitReceipt, transaction: &Transaction) -> Json {
     response("commit", [
         ("sequence", receipt.sequence.into()),
         ("wal_start", receipt.body_start.into()),
         ("wal_end", receipt.end.into()),
+        ("rows", Json::array(transaction.rows.changes.iter().map(change_json))),
     ])
 }
 
@@ -347,11 +349,19 @@ fn change_json(change: &Change) -> Json {
         Check::Missing => "missing".into(),
         Check::At(seq) => format!("@{seq}").into(),
     };
+    let patch = change.patch.as_ref().map(|fields| {
+        Json::array(fields.iter().map(|(field, values)| Json::object([
+            ("field", field.into()),
+            ("values", Json::array(values.iter().cloned().map(Json::from))),
+        ])))
+    });
     Json::object([
         ("key", key_json(&change.key)),
         ("check", check),
         ("previous", change.before.into()),
+        ("baseline", change.baseline.into()),
         ("present", change.after.is_some().into()),
+        ("patch", patch.into()),
     ])
 }
 

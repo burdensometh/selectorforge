@@ -1,10 +1,11 @@
 use super::binary::{Decoder, Encoder};
 use super::{frame, records};
 use crate::posting::{Event, derive};
-use crate::primary::{Change, MAX_BATCH, MAX_TERMS, Prepared, Primary};
+use crate::primary::{Change, MAX_BATCH, MAX_FIELDS, MAX_TERMS, Prepared, Primary};
 use crate::{Error, Result, Sequence};
 
-const BODY_FORMAT: u8 = 1;
+const BODY_FORMAT: u8 = 2;
+const LEGACY_BODY_FORMAT: u8 = 1;
 const MAX_POSTINGS: usize = MAX_BATCH * MAX_TERMS * 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,6 +47,14 @@ impl Transaction {
             records::check(&mut encoder, change.check);
             encoder.u64(change.before.unwrap_or(0));
             records::row(&mut encoder, change.after.as_ref())?;
+            encoder.u64(change.baseline.unwrap_or(0));
+            match &change.patch {
+                Some(fields) => {
+                    encoder.u8(1);
+                    records::fields(&mut encoder, fields)?;
+                }
+                None => encoder.u8(0),
+            }
             check_frame_capacity(&encoder)?;
         }
         encoder.sized(self.postings.len())?;
@@ -59,7 +68,8 @@ impl Transaction {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut decoder = Decoder::new(bytes);
-        if decoder.u8()? != BODY_FORMAT {
+        let format = decoder.u8()?;
+        if format != BODY_FORMAT && format != LEGACY_BODY_FORMAT {
             return Err(Error::Corrupt("unsupported transaction encoding".into()));
         }
         let seq = decoder.u64()?;
@@ -80,7 +90,25 @@ impl Transaction {
                 _ => return Err(Error::Corrupt("invalid transaction predecessor".into())),
             };
             let after = records::read_row(&mut decoder, &key)?;
-            changes.push(Change { key, before, check, after });
+            let (baseline, patch) = if format == LEGACY_BODY_FORMAT {
+                (before, None)
+            } else {
+                let baseline = match decoder.u64()? {
+                    0 => None,
+                    prior if prior < seq => Some(prior),
+                    _ => return Err(Error::Corrupt("invalid patch baseline".into())),
+                };
+                let patch = match decoder.u8()? {
+                    0 => None,
+                    1 => Some(records::read_fields(&mut decoder, MAX_FIELDS * MAX_TERMS)?),
+                    _ => return Err(Error::Corrupt("invalid patch marker".into())),
+                };
+                if patch.is_some() && after.is_none() {
+                    return Err(Error::Corrupt("patch without a resulting row".into()));
+                }
+                (baseline, patch)
+            };
+            changes.push(Change { key, check, before, baseline, after, patch });
         }
 
         let count = decoder.sized(MAX_POSTINGS)?;
